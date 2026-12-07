@@ -35,7 +35,15 @@ def test_debug_scheduler_on_idle_machine(qscheduler_test):
     machine = _machine(qs)
     assert machine["queue_size"] == 3
     assert machine["users"] == []
-    assert machine["running_session"] is None
+    assert machine["running_sessions"] == []
+    assert machine["pool"] == {
+        "weight": 1000,
+        "vtime_s": 0.0,
+        "vtime_pending_s": 0.0,
+        "tasks_in_backend": 0,
+        "queued_tasks": 0,
+        "blocked": False,
+    }
     assert not machine["suspended"]
     assert not machine["unavailable"]
 
@@ -76,11 +84,44 @@ def test_debug_scheduler_reports_running_session(qscheduler_test):
     qs.start()
     session = qs.new_session(30, owner="alice")
     qs.wait_for_session_open(session)
-    assert _machine(qs)["running_session"] == {"id": session, "queue": []}
+    [running] = _machine(qs)["running_sessions"]
+    assert running["id"] == session
+    assert running["share"] == "exclusive"
+    assert running["tasks_in_backend"] == 0
+    assert running["queue"] == []
     qs.cancel_session(session)
     qs.wait_for_session_closed(session)
-    assert _machine(qs)["running_session"] is None
+    assert _machine(qs)["running_sessions"] == []
     assert _user(qs, "alice")["usage_s"] > 0
+
+
+def test_debug_scheduler_reports_shared_sessions_and_pool(qscheduler_test):
+    qs = qscheduler_test
+    qs.config(queue_size=1, shared_sessions=(100, 1000, 100))
+    qs.start()
+    first = qs.new_session(30, share=300)
+    second = qs.new_session(30, share=200)
+    qs.wait_for_session_open(first)
+    qs.wait_for_session_open(second)
+    running = qs.submit(TT().compute_time(60), session_id=first)
+    qs.wait_for_running(running)
+    queued = qs.submit(TT(), session_id=first)
+    pool_task = qs.submit(TT(), user="bob")
+
+    machine = _machine(qs)
+    first_info, second_info = machine["running_sessions"]
+    assert (first_info["id"], first_info["share"]) == (first, 300)
+    assert first_info["tasks_in_backend"] == 1
+    assert first_info["queue"] == [queued]
+    assert first_info["vtime_s"] > 0
+    assert first_info["vtime_pending_s"] == first_info["vtime_s"]
+    assert (second_info["id"], second_info["share"]) == (second, 200)
+    assert second_info["vtime_s"] == 0
+    # The idle second session's share goes to the pool.
+    assert machine["pool"]["weight"] == 700
+    assert machine["pool"]["queued_tasks"] == 1
+    qs.cancel_task(running)
+    qs.wait_for_finished(pool_task)
 
 
 def test_debug_scheduler_reports_suspension(qscheduler_test):

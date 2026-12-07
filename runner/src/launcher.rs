@@ -1,15 +1,14 @@
 use crate::backend::{Backend, FromBackendMessage};
 use crate::callback::{Notifier, NotifierMap, NotifyEvent};
-use crate::core::{Core, CoreRef, CoreSplitMut};
+use crate::core::{CoreRef, CoreSplitMut};
 use crate::db;
-use crate::machine::{Machine, MachineMap, QueueItem, ResumeTask};
+use crate::machine::{Machine, ResumeTask, RunningSession, SessionBill};
 use crate::project::{ProjectId, ProjectMap};
 use crate::session::{Session, SessionInfo, SessionMap, SessionState};
 use crate::suspension::SuspendCancel;
-use crate::task::{CompletedState, Task, TaskInfo, TaskKind, TaskMap, TaskState};
+use crate::task::{CompletedState, Task, TaskInfo, TaskMap, TaskState};
 use crate::user::UserMap;
 use crate::{MachineId, SessionId, TaskId};
-use bytes::Bytes;
 use chrono::{DateTime, SubsecRound, Utc};
 use std::collections::HashMap;
 use std::future::pending;
@@ -44,14 +43,6 @@ pub fn start_launcher(
     })
 }
 
-struct RunningSession {
-    session_id: SessionId,
-    project_id: ProjectId,
-    deadline: Instant,
-    opened_at: Instant,
-    exec_time: Duration,
-}
-
 /// Error recorded on a task cancelled because it exceeded its time limit.
 const TASK_TIME_LIMIT_ERROR: &str = "Task time limit exceeded";
 /// Error recorded on a task failed because its project ran out of time.
@@ -66,20 +57,28 @@ struct RunningTask {
     elapsed: Duration,
     elapsed_at: Instant,
     time_limit: Duration,
-    /// Project charged for the task's time; `None` for session tasks (charged via the session).
-    project_id: Option<ProjectId>,
+    /// Project billed for the task's time (a session task's is its session's).
+    project_id: ProjectId,
+    /// The session of a session task: its running time counts as used for the session's fee.
+    session_id: Option<SessionId>,
     /// Estimate already added to the project's `in_flight`. Never persisted or reported: on
     /// completion it's replaced by the backend's exact exec time (see `settle_in_flight`).
     charged: Duration,
 }
 
 impl RunningTask {
-    fn new(elapsed: Duration, time_limit: Duration, project_id: Option<ProjectId>) -> Self {
+    fn new(
+        elapsed: Duration,
+        time_limit: Duration,
+        project_id: ProjectId,
+        session_id: Option<SessionId>,
+    ) -> Self {
         RunningTask {
             elapsed,
             elapsed_at: Instant::now(),
             time_limit,
             project_id,
+            session_id,
             charged: Duration::ZERO,
         }
     }
@@ -100,6 +99,40 @@ impl RunningTask {
     fn is_over_time_limit(&self) -> bool {
         self.elapsed() >= self.time_limit
     }
+
+    /// The running time charged for the task so far: capped at its own limit (see
+    /// `check_running_tasks`).
+    fn charged_elapsed(&self) -> Duration {
+        self.elapsed().min(self.time_limit)
+    }
+}
+
+/// The time each session's running tasks have run so far, by the same estimate their projects
+/// are charged in `in_flight`: it counts as used for the session's fee, so the fee doesn't grow
+/// for it while the task's own time is on its way to being billed.
+fn running_time_by_session(
+    running_tasks: &HashMap<TaskId, RunningTask>,
+) -> HashMap<SessionId, Duration> {
+    let mut by_session = HashMap::new();
+    for rt in running_tasks.values() {
+        if let Some(session_id) = rt.session_id {
+            *by_session.entry(session_id).or_default() += rt.charged_elapsed();
+        }
+    }
+    by_session
+}
+
+/// The time session `session_id`'s running tasks other than `except` have run so far.
+fn session_running_time(
+    running_tasks: &HashMap<TaskId, RunningTask>,
+    session_id: SessionId,
+    except: Option<TaskId>,
+) -> Duration {
+    running_tasks
+        .iter()
+        .filter(|(task_id, rt)| rt.session_id == Some(session_id) && Some(**task_id) != except)
+        .map(|(_, rt)| rt.charged_elapsed())
+        .sum()
 }
 
 /// Lower bound of a task's running time from the backend's reported start, assuming the
@@ -124,15 +157,18 @@ enum DbUpdate {
     TaskFinished {
         task_id: TaskId,
         completed: CompletedState,
+        session_fee: Option<db::SessionFee>,
     },
     TaskFailed {
         task_id: TaskId,
         completed: CompletedState,
         error: String,
+        session_fee: Option<db::SessionFee>,
     },
     TaskCancelled {
         task_id: TaskId,
         completed: CompletedState,
+        session_fee: Option<db::SessionFee>,
     },
     SessionOpened {
         session_id: SessionId,
@@ -141,13 +177,27 @@ enum DbUpdate {
     SessionClosed {
         session_id: SessionId,
         exec_time: Duration,
+        fee: Duration,
         timestamp: DateTime<Utc>,
         cancelled_tasks: Vec<TaskId>,
     },
-    SessionExecTime {
+    SessionCheckpoint {
         session_id: SessionId,
-        exec_time_ms: i64,
+        exec_time: Duration,
+        fee: Duration,
     },
+}
+
+impl DbUpdate {
+    /// Attaches the checkpoint of the task's session to an update ending a task.
+    fn set_session_fee(&mut self, fee: db::SessionFee) {
+        match self {
+            DbUpdate::TaskFinished { session_fee, .. }
+            | DbUpdate::TaskFailed { session_fee, .. }
+            | DbUpdate::TaskCancelled { session_fee, .. } => *session_fee = Some(fee),
+            _ => unreachable!("not an update ending a task"),
+        }
+    }
 }
 
 /// Resolves a project's name for embedding in a `TaskInfo`/`SessionInfo` notify payload.
@@ -179,7 +229,7 @@ fn notify_task(
     let project = task
         .config()
         .parent
-        .project_id()
+        .pool_project_id()
         .and_then(|pid| project_name(project_map, pid));
     let info = TaskInfo::build(
         task,
@@ -209,74 +259,87 @@ fn notify_session(
     send_notify(notifier, NotifyEvent::Session { session: info });
 }
 
-fn pick_task(
-    core: &mut Core,
-    machine_id: MachineId,
-    running_session: &mut Option<RunningSession>,
-    no_assignments: bool,
+/// Opens waiting sessions while they fit. `backend_empty`: no task is in the backend.
+#[allow(clippy::too_many_arguments)]
+fn try_start_sessions(
+    task_map: &TaskMap,
+    session_map: &mut SessionMap,
+    project_map: &mut ProjectMap,
+    user_map: &mut UserMap,
+    notifiers: &NotifierMap,
+    machine: &mut Machine,
+    backend_empty: bool,
     db_updates: &mut Vec<DbUpdate>,
-) -> Option<(TaskId, TaskKind, Bytes)> {
-    let CoreSplitMut {
-        machine_map,
-        task_map,
-        session_map,
-        project_map,
-        user_map,
-        notifiers,
-        ..
-    } = core.split_mut();
-    let machine = machine_map.get_machine_mut(machine_id);
+) {
+    machine.set_pool_blocked(false);
     loop {
-        if running_session.is_some() {
-            if let Some(task_id) = machine.pop_session_task() {
-                let Some(task) = task_map.find_task_mut(task_id) else {
-                    continue;
-                };
-                return Some((task_id, task.config().kind, task.config().payload.clone()));
-            } else {
-                break None;
+        let current_free = machine.current_session_share().complement();
+        if current_free.is_zero() {
+            break;
+        }
+        // Strict head-of-line: the highest-priority waiting session starts if it fits, otherwise
+        // no session starts. Letting a smaller session that fits go first would starve large
+        // ones (an exclusive session may never see the machine free). The capacity left unused
+        // meanwhile isn't idle: the pool's weight takes it.
+        // TODO (sessions): a reservation t0 for the top session, with backfilling of sessions
+        // that don't delay it.
+        let best_pool_usage = machine.best_pool_usage();
+        let Some((uq, session_id)) = machine
+            .user_queues_mut()
+            .filter_map(|uq| uq.top_session().map(|session_id| (uq, session_id)))
+            .min_by_key(|(uq, session_id)| (uq.effective_session_usage(), session_id.as_u64()))
+        else {
+            break;
+        };
+        let Some(session) = session_map.find_session_mut(session_id) else {
+            uq.pop_session();
+            continue;
+        };
+        if session.config.share_type.share() > current_free {
+            break;
+        }
+        if session.config.share_type.is_exclusive() {
+            // An exclusive session competes with the pool by usage, as it takes the whole
+            // machine: it waits while a pool task of a user with less usage is queued (the task
+            // wins a tie). Once it's next, no pool task is sent and it opens on an empty
+            // backend, so its time starts when it can use the machine.
+            // Within one user, submission order holds: when the pool's next task is the
+            // owner's own and older than the session, it goes first. (The frozen usage only
+            // keeps the owner's later pool work from delaying the session.)
+            if let Some((pool_usage, pool_task)) = best_pool_usage {
+                if pool_usage <= uq.effective_session_usage() {
+                    break;
+                }
+                if uq.head_task() == Some(pool_task)
+                    && task_map
+                        .find_task(pool_task)
+                        .is_some_and(|t| t.created_at() < session.created_at)
+                {
+                    break;
+                }
             }
-        } else {
-            match machine.pop_queue_item(no_assignments) {
-                None => break None,
-                Some(QueueItem::Task(task_id)) => {
-                    let Some(task) = task_map.find_task_mut(task_id) else {
-                        continue;
-                    };
-                    return Some((task_id, task.config().kind, task.config().payload.clone()));
-                }
-                Some(QueueItem::Session(session_id)) => {
-                    let Some(session) = session_map.find_session_mut(session_id) else {
-                        continue;
-                    };
-                    assert!(running_session.is_none());
-                    let project_id = session.config.project_id;
-                    let now = Instant::now();
-                    let opened_at = Utc::now();
-                    session.state = SessionState::Open { opened_at };
-                    machine.start_session(session_id);
-                    *running_session = Some(RunningSession {
-                        session_id,
-                        project_id,
-                        deadline: now + session.config.time_limit,
-                        opened_at: now,
-                        exec_time: Duration::ZERO,
-                    });
-                    notify_session(
-                        notifiers,
-                        session,
-                        &machine.config().name,
-                        project_map,
-                        user_map,
-                    );
-                    db_updates.push(DbUpdate::SessionOpened {
-                        session_id,
-                        timestamp: opened_at,
-                    });
-                    continue;
-                }
+            if !backend_empty {
+                machine.set_pool_blocked(true);
+                break;
             }
         }
+        uq.pop_session();
+        // TODO (sessions): Check that are still time on project.
+        let now = Instant::now();
+        let opened_at = Utc::now();
+        session.state = SessionState::Open { opened_at };
+        machine.start_session(now, session);
+        notify_session(
+            notifiers,
+            session,
+            &machine.config().name,
+            project_map,
+            user_map,
+        );
+        db_updates.push(DbUpdate::SessionOpened {
+            session_id,
+            timestamp: opened_at,
+        });
     }
 }
 
@@ -317,16 +380,14 @@ fn check_running_tasks(
     backend: &Arc<dyn Backend>,
 ) {
     for rt in running_tasks.values_mut() {
-        if let Some(project_id) = rt.project_id {
-            // Capped at the task's own limit: past it the task is being cancelled, and if the
-            // backend can't confirm that (e.g. unreachable), the estimate mustn't grow without
-            // bound. The exact exec time replaces it once the task's final state arrives.
-            let elapsed = rt.elapsed().min(rt.time_limit);
-            project_map
-                .get_project_mut(project_id)
-                .add_in_flight(elapsed.saturating_sub(rt.charged));
-            rt.charged = rt.charged.max(elapsed);
-        }
+        // Capped at the task's own limit: past it the task is being cancelled, and if the
+        // backend can't confirm that (e.g. unreachable), the estimate mustn't grow without
+        // bound. The exact exec time replaces it once the task's final state arrives.
+        let elapsed = rt.charged_elapsed();
+        project_map
+            .get_project_mut(rt.project_id)
+            .add_in_flight(elapsed.saturating_sub(rt.charged));
+        rt.charged = rt.charged.max(elapsed);
     }
     for (&task_id, cancelling) in submitted_tasks.iter_mut() {
         if *cancelling {
@@ -339,8 +400,7 @@ fn check_running_tasks(
             TASK_TIME_LIMIT_ERROR
         } else if task_map
             .find_task(task_id)
-            .and_then(|t| t.config().parent.project_id())
-            .and_then(|pid| project_map.find_project(pid))
+            .and_then(|t| project_map.find_project(t.config().parent.project_id()))
             .is_some_and(|p| p.is_over_limit())
         {
             PROJECT_LIMIT_ERROR
@@ -353,33 +413,71 @@ fn check_running_tasks(
     }
 }
 
-/// Cancels every submitted task of `s`, cancels its remaining queued tasks, and frees the
-/// machine. Shared by the deadline/over-limit close path and the on-demand session cancel path.
+/// Applies a session's bill in memory: bills the change of its fee to its project and records
+/// its open time and fee on the session.
+fn apply_session_bill(
+    bill: &SessionBill,
+    project_map: &mut ProjectMap,
+    session_map: &mut SessionMap,
+) {
+    project_map
+        .get_project_mut(bill.project_id)
+        .bill_fee_change(bill.old_fee, bill.fee);
+    let session = session_map.get_session_mut(bill.session_id);
+    session.consumed = bill.exec_time;
+    session.fee = bill.fee;
+}
+
+/// Applies a session's bill in memory and records it in the DB.
+fn record_session_bill(
+    bill: &SessionBill,
+    project_map: &mut ProjectMap,
+    session_map: &mut SessionMap,
+    db_updates: &mut Vec<DbUpdate>,
+) {
+    apply_session_bill(bill, project_map, session_map);
+    db_updates.push(DbUpdate::SessionCheckpoint {
+        session_id: bill.session_id,
+        exec_time: bill.exec_time,
+        fee: bill.fee,
+    });
+}
+
+/// Closes an open session, already removed from the machine: charges it up to now, asks the
+/// backend to cancel its submitted tasks and cancels its queued ones. `running` is the time its
+/// running tasks have run so far, taken before any of them was failed: it's used, not idle,
+/// time for the final fee, and is billed as those tasks' own time when they end. Shared by every way a
+/// running session ends (deadline, project limit, cancel request, machine suspension).
 #[allow(clippy::too_many_arguments)]
 fn close_running_session(
-    s: &RunningSession,
-    exec_time: Duration,
+    mut s: RunningSession,
     task_map: &mut TaskMap,
     session_map: &mut SessionMap,
-    machine_map: &mut MachineMap,
-    project_map: &ProjectMap,
+    project_map: &mut ProjectMap,
     user_map: &mut UserMap,
-    machine_id: MachineId,
+    machine: &mut Machine,
     backend: &Arc<dyn Backend>,
     submitted_tasks: &mut HashMap<TaskId, bool>,
     notifiers: &NotifierMap,
     db_updates: &mut Vec<DbUpdate>,
+    running: Duration,
 ) {
+    let bill = machine.checkpoint_closing_session(&mut s, Instant::now(), running);
+    apply_session_bill(&bill, project_map, session_map);
+    // Only this session's tasks: tasks of other sessions and of the pool may share the backend.
     for (task_id, cancelling) in submitted_tasks.iter_mut() {
-        request_backend_cancel(task_map, backend, *task_id, cancelling);
+        if task_map
+            .find_task(*task_id)
+            .is_some_and(|t| t.config().parent.session_id() == Some(s.session_id))
+        {
+            request_backend_cancel(task_map, backend, *task_id, cancelling);
+        }
     }
     let session = session_map.get_session_mut(s.session_id);
     let now = Utc::now();
     session.close(now, user_map);
-    session.consumed = exec_time;
-    let machine = machine_map.get_machine_mut(machine_id);
     let mut cancelled_tasks = Vec::new();
-    while let Some(task_id) = machine.pop_session_task() {
+    while let Some(task_id) = s.queue.pop_front() {
         debug!(%task_id, "Cancelling unsubmitted task");
         let task = task_map.get_task_mut(task_id);
         task.set_state(
@@ -401,9 +499,6 @@ fn close_running_session(
         );
         cancelled_tasks.push(task_id);
     }
-    machine.close_session();
-    machine.decay_update(Instant::now());
-    machine.record_closed_session(session.config.owner_id, exec_time);
     notify_session(
         notifiers,
         session,
@@ -413,7 +508,8 @@ fn close_running_session(
     );
     db_updates.push(DbUpdate::SessionClosed {
         session_id: s.session_id,
-        exec_time,
+        exec_time: bill.exec_time,
+        fee: bill.fee,
         timestamp: now,
         cancelled_tasks,
     });
@@ -440,6 +536,7 @@ fn close_queued_session(
     db_updates.push(DbUpdate::SessionClosed {
         session_id: session.id,
         exec_time: Duration::ZERO,
+        fee: Duration::ZERO,
         timestamp: now,
         cancelled_tasks: Vec::new(),
     });
@@ -492,7 +589,10 @@ impl FailContext<'_> {
         }
         let config = self.task_map.get_task_mut(task_id).config();
         machine.decay_update(Instant::now());
-        machine.record_finished_task_in_backend(config, consumed);
+        let bill =
+            machine.record_finished_task_in_backend(task_id, config, consumed, Duration::ZERO);
+        // Submitted tasks are failed only after their session has closed.
+        debug_assert!(bill.is_none());
         let completed = CompletedState {
             consumed,
             timestamp: Utc::now(),
@@ -510,9 +610,7 @@ impl FailContext<'_> {
             self.user_map,
         );
         let project_id = task.config().parent.project_id();
-        if let Some(project_id) = project_id
-            && (!completed.consumed.is_zero() || !charged.is_zero())
-        {
+        if !completed.consumed.is_zero() || !charged.is_zero() {
             self.project_map
                 .get_project_mut(project_id)
                 .settle_in_flight(charged, completed.consumed);
@@ -529,6 +627,7 @@ impl FailContext<'_> {
             task_id,
             completed,
             error: self.error.to_string(),
+            session_fee: None,
         });
     }
 }
@@ -595,17 +694,23 @@ async fn launcher_main(
         {
             running_tasks.insert(
                 rt.task_id,
+                // Resumed session tasks are cancelled (restore closes their sessions), so only
+                // pool tasks get here.
                 RunningTask::new(
                     elapsed_since_backend_start(started_at, max_clock_skew),
                     rt.time_limit,
                     rt.project_id,
+                    None,
                 ),
             );
         }
     }
 
-    let mut running_session: Option<RunningSession> = None;
     let mut shutting_down = false;
+    // Copied from the machine's open sessions at the end of each iteration, for the `select!`,
+    // which runs without the core lock. Restore never leaves a session open.
+    let mut next_session_deadline: Option<Instant> = None;
+    let mut has_running_sessions = false;
 
     loop {
         let event = select! {
@@ -615,15 +720,15 @@ async fn launcher_main(
             _ = notifier.notified() =>
                 LauncherEvent::Notified,
             _ = async {
-                if let Some(s) = &running_session {
-                    sleep_until(s.deadline).await;
+                if let Some(deadline) = next_session_deadline {
+                    sleep_until(deadline).await;
                 } else {
                     pending().await
                 }
             } =>
                 LauncherEvent::SessionEnd,
             _ = async {
-                if running_session.is_some() || !submitted_tasks.is_empty() {
+                if has_running_sessions || !submitted_tasks.is_empty() {
                     limit_check_interval.tick().await;
                 } else {
                     pending().await
@@ -660,61 +765,55 @@ async fn launcher_main(
                     // stops (machine reconfiguration), the projects stay in memory and the
                     // restored tasks are charged again from scratch.
                     for rt in running_tasks.values() {
-                        if let Some(project_id) = rt.project_id
-                            && let Some(project) = project_map.find_project_mut(project_id)
-                        {
+                        if let Some(project) = project_map.find_project_mut(rt.project_id) {
                             project.settle_in_flight(rt.charged, Duration::ZERO);
                         }
                     }
-                    // Checkpoint the running session so its time since the last periodic
-                    // checkpoint is not lost; restore closes it at this checkpoint.
-                    if let Some(s) = running_session.as_mut() {
-                        let exec_time = Instant::now() - s.opened_at;
-                        let delta = exec_time - s.exec_time;
-                        s.exec_time = exec_time;
-                        project_map
-                            .get_project_mut(s.project_id)
-                            .update_consumed(delta);
-                        session_map.get_session_mut(s.session_id).consumed = exec_time;
-                        db_updates.push(DbUpdate::SessionExecTime {
-                            session_id: s.session_id,
-                            exec_time_ms: exec_time.as_millis() as i64,
-                        });
+                    // Checkpoint the open sessions so their time since the last periodic
+                    // checkpoint is not lost; restore closes them at this checkpoint.
+                    let running = running_time_by_session(&running_tasks);
+                    let bills = machine_map
+                        .get_machine_mut(machine_id)
+                        .checkpoint_sessions(Instant::now(), &running);
+                    for bill in &bills {
+                        record_session_bill(bill, project_map, session_map, &mut db_updates);
                     }
                 }
                 LauncherEvent::SessionEnd | LauncherEvent::PeriodicCheck => {
-                    if let Some(s) = running_session.as_mut() {
-                        let exec_time = Instant::now() - s.opened_at;
-                        let delta = exec_time - s.exec_time;
-                        s.exec_time = exec_time;
-                        let project = project_map.get_project_mut(s.project_id);
-                        project.update_consumed(delta);
-                        if matches!(event, LauncherEvent::PeriodicCheck) && !project.is_over_limit()
-                        {
-                            debug!(session_id = %s.session_id, delta_ms=delta.as_millis(), "Session check passed");
-                            session_map.get_session_mut(s.session_id).consumed = exec_time;
-                            db_updates.push(DbUpdate::SessionExecTime {
-                                session_id: s.session_id,
-                                exec_time_ms: exec_time.as_millis() as i64,
-                            });
-                        } else {
-                            debug!(session_id=%s.session_id, "Session overtime/end of session");
-                            close_running_session(
-                                s,
-                                exec_time,
-                                task_map,
-                                session_map,
-                                machine_map,
-                                project_map,
-                                user_map,
-                                machine_id,
-                                &backend,
-                                &mut submitted_tasks,
-                                notifiers,
-                                &mut db_updates,
-                            );
-                            running_session = None;
-                        }
+                    let machine = machine_map.get_machine_mut(machine_id);
+                    let now = Instant::now();
+                    let running = running_time_by_session(&running_tasks);
+                    for bill in machine.checkpoint_sessions(now, &running) {
+                        debug!(session_id = %bill.session_id, fee_ms = bill.fee.as_millis(), "Session checkpoint");
+                        record_session_bill(&bill, project_map, session_map, &mut db_updates);
+                    }
+                    let to_close: Vec<SessionId> = machine
+                        .running_sessions_mut()
+                        .filter(|s| {
+                            now >= s.deadline
+                                || project_map
+                                    .find_project(s.project_id)
+                                    .is_some_and(|p| p.is_over_limit())
+                        })
+                        .map(|s| s.session_id)
+                        .collect();
+                    for session_id in to_close {
+                        debug!(%session_id, "Session overtime/end of session");
+                        let s = machine.close_session(session_id).unwrap();
+                        let running = session_running_time(&running_tasks, session_id, None);
+                        close_running_session(
+                            s,
+                            task_map,
+                            session_map,
+                            project_map,
+                            user_map,
+                            machine,
+                            &backend,
+                            &mut submitted_tasks,
+                            notifiers,
+                            &mut db_updates,
+                            running,
+                        );
                     }
                     if matches!(event, LauncherEvent::PeriodicCheck) {
                         check_running_tasks(
@@ -773,6 +872,7 @@ async fn launcher_main(
                                             elapsed,
                                             task.config().time_limit,
                                             task.config().parent.project_id(),
+                                            task.config().parent.session_id(),
                                         ),
                                     );
                                 }
@@ -804,7 +904,7 @@ async fn launcher_main(
                                 error: reason.to_string(),
                             };
                         }
-                        let (db_update, exec_time) = match &state {
+                        let (mut db_update, exec_time) = match &state {
                             TaskState::Waiting => unreachable!(),
                             TaskState::Running => {
                                 let task = task_map.get_task_mut(task_id);
@@ -817,6 +917,7 @@ async fn launcher_main(
                                     DbUpdate::TaskFinished {
                                         task_id,
                                         completed: *completed,
+                                        session_fee: None,
                                     },
                                     completed.consumed,
                                 )
@@ -828,6 +929,7 @@ async fn launcher_main(
                                         task_id,
                                         completed: *completed,
                                         error: error.clone(),
+                                        session_fee: None,
                                     },
                                     completed.consumed,
                                 )
@@ -841,17 +943,30 @@ async fn launcher_main(
                                         DbUpdate::TaskCancelled {
                                             task_id,
                                             completed: *completed,
+                                            session_fee: None,
                                         },
                                         completed.consumed,
                                     )
                                 }
                             }
                         };
-                        db_updates.push(db_update);
                         let task = task_map.get_task_mut(task_id);
                         let machine = machine_map.get_machine_mut(machine_id);
                         machine.decay_update(Instant::now());
-                        machine.record_finished_task_in_backend(task.config(), exec_time);
+                        let running = task
+                            .config()
+                            .parent
+                            .session_id()
+                            .map(|session_id| {
+                                session_running_time(&running_tasks, session_id, Some(task_id))
+                            })
+                            .unwrap_or_default();
+                        let bill = machine.record_finished_task_in_backend(
+                            task_id,
+                            task.config(),
+                            exec_time,
+                            running,
+                        );
                         notify_task(
                             notifiers,
                             task,
@@ -865,13 +980,22 @@ async fn launcher_main(
                             .remove(&task_id)
                             .map(|rt| rt.charged)
                             .unwrap_or(Duration::ZERO);
-                        if (!exec_time.is_zero() || !charged.is_zero())
-                            && let Some(project_id) = task.config().parent.project_id()
-                        {
+                        if !exec_time.is_zero() || !charged.is_zero() {
                             project_map
-                                .get_project_mut(project_id)
+                                .get_project_mut(task.config().parent.project_id())
                                 .settle_in_flight(charged, exec_time);
                         }
+                        // In the DB, the fee is written in the same transaction as the task's
+                        // time, so the project's consumption never decreases.
+                        if let Some(bill) = bill {
+                            apply_session_bill(&bill, project_map, session_map);
+                            db_update.set_session_fee(db::SessionFee {
+                                session_id: bill.session_id,
+                                exec_time: bill.exec_time,
+                                fee: bill.fee,
+                            });
+                        }
+                        db_updates.push(db_update);
                     }
                 },
             }
@@ -881,30 +1005,23 @@ async fn launcher_main(
             let task_cancels = machine.take_task_cancel_requests();
 
             for session_id in session_cancels {
-                if running_session.as_ref().map(|s| s.session_id) == Some(session_id) {
-                    let s = running_session.take().unwrap();
-                    let exec_time = Instant::now() - s.opened_at;
-                    let delta = exec_time - s.exec_time;
-                    project_map
-                        .get_project_mut(s.project_id)
-                        .update_consumed(delta);
+                if let Some(s) = machine.close_session(session_id) {
                     debug!(%session_id, "Cancelling running session on request");
+                    let running = session_running_time(&running_tasks, session_id, None);
                     close_running_session(
-                        &s,
-                        exec_time,
+                        s,
                         task_map,
                         session_map,
-                        machine_map,
                         project_map,
                         user_map,
-                        machine_id,
+                        machine,
                         &backend,
                         &mut submitted_tasks,
                         notifiers,
                         &mut db_updates,
+                        running,
                     );
                 } else {
-                    let machine = machine_map.get_machine_mut(machine_id);
                     let session = session_map.get_session_mut(session_id);
                     if machine.remove_queued_session(session_id, session.config.owner_id) {
                         debug!(%session_id, "Cancelling queued session on request");
@@ -925,7 +1042,6 @@ async fn launcher_main(
                     debug!(%task_id, "Task cancel requested");
                     request_backend_cancel(task_map, &backend, task_id, cancelling);
                 } else {
-                    let machine = machine_map.get_machine_mut(machine_id);
                     let task = task_map.get_task_mut(task_id);
                     if machine.remove_queued_task(task_id, task.config().user_id) {
                         debug!(%task_id, "Cancelling queued task on request");
@@ -941,21 +1057,20 @@ async fn launcher_main(
                         db_updates.push(DbUpdate::TaskCancelled {
                             task_id,
                             completed: CompletedState::new_zero_now(),
+                            session_fee: None,
                         });
                     }
                 }
             }
 
-            let suspend_cancels = machine_map
-                .get_machine_mut(machine_id)
-                .take_suspend_cancel_requests();
+            let suspend_cancels = machine.take_suspend_cancel_requests();
             for (cancel, error) in suspend_cancels {
                 debug!(?cancel, "Applying machine suspension to existing work");
                 let mut ctx = FailContext {
                     task_map,
                     project_map,
                     user_map,
-                    machine_name: machine_map.get_machine(machine_id).config().name.clone(),
+                    machine_name: machine.config().name.clone(),
                     notifiers,
                     db_updates: &mut db_updates,
                     error: &error,
@@ -963,28 +1078,29 @@ async fn launcher_main(
                 match cancel {
                     SuspendCancel::None => {}
                     SuspendCancel::Waiting | SuspendCancel::All => {
-                        let machine = machine_map.get_machine_mut(machine_id);
-                        for item in machine.take_queued_items() {
-                            match item {
-                                QueueItem::Task(task_id) => {
-                                    ctx.fail_queued_task(task_id);
-                                }
-                                QueueItem::Session(session_id) => {
-                                    let session = session_map.get_session_mut(session_id);
-                                    close_queued_session(
-                                        session,
-                                        machine,
-                                        ctx.project_map,
-                                        ctx.user_map,
-                                        notifiers,
-                                        ctx.db_updates,
-                                    );
-                                }
-                            }
+                        for session_id in machine.take_queued_sessions() {
+                            let session = session_map.get_session_mut(session_id);
+                            close_queued_session(
+                                session,
+                                machine,
+                                ctx.project_map,
+                                ctx.user_map,
+                                notifiers,
+                                ctx.db_updates,
+                            );
                         }
-                        if let Some(s) = running_session.take() {
-                            let machine = machine_map.get_machine_mut(machine_id);
-                            while let Some(task_id) = machine.pop_session_task() {
+                        for task_id in machine.take_queued_tasks() {
+                            ctx.fail_queued_task(task_id);
+                        }
+                        let session_ids: Vec<SessionId> = machine
+                            .running_sessions_mut()
+                            .map(|s| s.session_id)
+                            .collect();
+                        for session_id in session_ids {
+                            let mut s = machine.close_session(session_id).unwrap();
+                            // Before its running tasks are failed below and stop being tracked.
+                            let running = session_running_time(&running_tasks, session_id, None);
+                            while let Some(task_id) = s.queue.pop_front() {
                                 ctx.fail_queued_task(task_id);
                             }
                             // Its submitted tasks fail as well: closing the session would cancel
@@ -994,7 +1110,7 @@ async fn launcher_main(
                                 .copied()
                                 .filter(|t| {
                                     ctx.task_map.find_task(*t).is_some_and(|t| {
-                                        t.config().parent.session_id() == Some(s.session_id)
+                                        t.config().parent.session_id() == Some(session_id)
                                     })
                                 })
                                 .collect();
@@ -1008,30 +1124,23 @@ async fn launcher_main(
                                     &mut fail_reasons,
                                 );
                             }
-                            let exec_time = Instant::now() - s.opened_at;
-                            let delta = exec_time - s.exec_time;
-                            ctx.project_map
-                                .get_project_mut(s.project_id)
-                                .update_consumed(delta);
-                            debug!(session_id = %s.session_id, "Closing running session on machine suspension");
+                            debug!(%session_id, "Closing running session on machine suspension");
                             close_running_session(
-                                &s,
-                                exec_time,
+                                s,
                                 ctx.task_map,
                                 session_map,
-                                machine_map,
                                 ctx.project_map,
                                 ctx.user_map,
-                                machine_id,
+                                machine,
                                 &backend,
                                 &mut submitted_tasks,
                                 notifiers,
                                 ctx.db_updates,
+                                running,
                             );
                         }
                         if cancel == SuspendCancel::All {
                             let task_ids: Vec<TaskId> = submitted_tasks.keys().copied().collect();
-                            let machine = machine_map.get_machine_mut(machine_id);
                             for task_id in task_ids {
                                 ctx.fail_submitted_task(
                                     task_id,
@@ -1047,62 +1156,59 @@ async fn launcher_main(
                 }
             }
 
+            try_start_sessions(
+                task_map,
+                session_map,
+                project_map,
+                user_map,
+                notifiers,
+                machine,
+                submitted_tasks.is_empty(),
+                &mut db_updates,
+            );
+
             // No new submissions while shutting down: the backend id of a task submitted now
             // would not be recorded before exit.
-            while !shutting_down
-                && submitted_tasks.len() < queue_size
-                && let Some((task_id, kind, payload)) = pick_task(
-                    &mut core,
-                    machine_id,
-                    &mut running_session,
-                    submitted_tasks.is_empty(),
-                    &mut db_updates,
-                )
+            while submitted_tasks.len() < queue_size
+                && !shutting_down
+                && let Some(task_id) = machine.pick_task()
             {
-                let project_limit_exceeded = {
-                    let split = core.split();
-                    split
-                        .task_map
-                        .find_task(task_id)
-                        .and_then(|t| t.config().parent.project_id())
-                        .and_then(|pid| split.project_map.find_project(pid))
-                        .map(|p| p.is_over_limit())
-                        .unwrap_or(false)
-                };
+                let task = task_map.get_task_mut(task_id);
+                let project_limit_exceeded = project_map
+                    .find_project(task.config().parent.project_id())
+                    .is_some_and(|p| p.is_over_limit());
                 if project_limit_exceeded {
                     let error = PROJECT_LIMIT_ERROR.to_string();
                     let state = TaskState::simple_error(error.clone());
                     let completed = *state.completed().unwrap();
-                    let split = core.split();
                     notify_task(
-                        split.notifiers,
-                        split.task_map.find_task(task_id).unwrap(),
+                        notifiers,
+                        task,
                         &state,
-                        &split.machine_map.get_machine(machine_id).config().name,
-                        split.project_map,
-                        split.user_map,
+                        machine.config().name.as_str(),
+                        project_map,
+                        user_map,
                     );
-                    let split = core.split_mut();
-                    split
-                        .task_map
-                        .get_task_mut(task_id)
-                        .set_state(state, split.user_map);
+                    task.set_state(state, user_map);
                     db_updates.push(DbUpdate::TaskFailed {
                         task_id,
                         completed,
                         error,
+                        session_fee: None,
                     });
                 } else {
-                    let split = core.split_mut();
-                    let task = split.task_map.get_task_mut(task_id);
-                    split
-                        .machine_map
-                        .get_machine_mut(machine_id)
-                        .record_new_task_in_backend(task.config());
-                    backend.clone().submit_task(task_id, kind, payload);
+                    machine.record_new_task_in_backend(task_id, task.config());
+                    backend.clone().submit_task(
+                        task_id,
+                        task.config().kind,
+                        task.config().payload.clone(),
+                    );
                     submitted_tasks.insert(task_id, false);
                 }
             }
+
+            next_session_deadline = machine.next_session_deadline();
+            has_running_sessions = machine.has_running_sessions();
         }
 
         for update in db_updates {
@@ -1114,18 +1220,29 @@ async fn launcher_main(
                 DbUpdate::TaskStarted { task_id, timestamp } => {
                     db::update_task_started(&pool, task_id, timestamp).await
                 }
-                DbUpdate::TaskFinished { task_id, completed } => {
-                    db::update_task_finished(&pool, task_id, completed).await;
+                DbUpdate::TaskFinished {
+                    task_id,
+                    completed,
+                    session_fee,
+                } => {
+                    db::update_task_finished(&pool, task_id, completed, session_fee.as_ref()).await;
                 }
                 DbUpdate::TaskFailed {
                     task_id,
                     completed,
                     error,
+                    session_fee,
                 } => {
-                    db::update_task_failed(&pool, task_id, completed, &error).await;
+                    db::update_task_failed(&pool, task_id, completed, &error, session_fee.as_ref())
+                        .await;
                 }
-                DbUpdate::TaskCancelled { task_id, completed } => {
-                    db::update_task_cancelled(&pool, task_id, completed).await;
+                DbUpdate::TaskCancelled {
+                    task_id,
+                    completed,
+                    session_fee,
+                } => {
+                    db::update_task_cancelled(&pool, task_id, completed, session_fee.as_ref())
+                        .await;
                 }
                 DbUpdate::SessionOpened {
                     session_id,
@@ -1134,6 +1251,7 @@ async fn launcher_main(
                 DbUpdate::SessionClosed {
                     session_id,
                     exec_time,
+                    fee,
                     timestamp,
                     cancelled_tasks,
                 } => {
@@ -1141,15 +1259,17 @@ async fn launcher_main(
                         &pool,
                         session_id,
                         exec_time,
+                        fee,
                         timestamp,
                         &cancelled_tasks,
                     )
                     .await
                 }
-                DbUpdate::SessionExecTime {
+                DbUpdate::SessionCheckpoint {
                     session_id,
-                    exec_time_ms,
-                } => db::update_session_exec_time(&pool, session_id, exec_time_ms).await,
+                    exec_time,
+                    fee,
+                } => db::update_session_checkpoint(&pool, session_id, exec_time, fee).await,
             }
         }
 

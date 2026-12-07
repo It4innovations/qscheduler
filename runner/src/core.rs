@@ -1,12 +1,14 @@
 use crate::backend::{BackendFuture, BackendStream, FromBackendMessage, create_backend};
 use crate::callback::{NotifierId, NotifierMap};
-use crate::config::{MachineConfiguration, RunnerConfiguration};
+use crate::config::RunnerConfiguration;
 use crate::db::close_dead_session;
 use crate::error::RunnerError;
 use crate::launcher::start_launcher;
 use crate::machine::{Machine, MachineConfig, MachineId, MachineMap, ResumeTask};
 use crate::project::{ProjectId, ProjectMap};
-use crate::session::{Session, SessionConfig, SessionId, SessionInfo, SessionMap, SessionState};
+use crate::session::{
+    Session, SessionConfig, SessionId, SessionInfo, SessionMap, SessionShareType, SessionState,
+};
 use crate::task::{Task, TaskConfig, TaskId, TaskInfo, TaskKind, TaskMap, TaskParent, TaskState};
 use crate::user::{User, UserId, UserMap};
 use crate::{BackendVersion, db};
@@ -83,7 +85,7 @@ impl Core {
         let mut machine_map: MachineMap = Default::default();
         let mut backend_receivers = HashMap::with_capacity(config.machines.len());
         for (machine_id, m) in config.machines {
-            let (machine, backend_receiver) = create_machine(machine_id, m);
+            let (machine, backend_receiver) = create_machine(machine_id, m.resolve());
             machine_map.insert(machine);
             backend_receivers.insert(machine_id, backend_receiver);
         }
@@ -162,8 +164,7 @@ impl Core {
         // (a re-queued session re-opens after restart and hits the same accounting).
         let project_ids: HashSet<ProjectId> = tasks
             .iter()
-            .filter_map(|t| t.project_id)
-            .filter_map(|id| ProjectId::try_from(id).ok())
+            .filter_map(|t| ProjectId::try_from(t.project_id).ok())
             .chain(
                 sessions
                     .iter()
@@ -250,11 +251,13 @@ impl Core {
                     machine_id,
                     project_id,
                     owner_id: UserId::from_db(s.user_id),
+                    share_type: SessionShareType::from_db(s.share_per_mille),
                     time_limit: Duration::from_millis(s.time_limit_ms as u64),
                     notifier: restore_notifier(s.notifier_id),
                 };
                 let mut session = Session::new(session_id, s.created_at, config);
                 session.consumed = Duration::from_millis(s.exec_time_ms.unwrap_or(0) as u64);
+                session.fee = Duration::from_millis(s.fee_ms.unwrap_or(0) as u64);
                 if let Some(opened_at) = s.opened_at {
                     // Was opened but crashed before (or without) a clean close: prefer the DB's
                     // own closed_at if it's already set (closed, just not yet reflected at the
@@ -262,11 +265,20 @@ impl Core {
                     // back to the last checkpoint (`updated_at`) rather than the restart time,
                     // which would overstate how long the session was actually open.
                     let closed_at = s.closed_at.or(s.updated_at).unwrap_or(now);
-                    // A session with `closed_at` set was already charged when it closed.
+                    // A session with `closed_at` set was already charged when it closed. Its
+                    // owner was charged the session's cost as it ran, but on a service start
+                    // fair share usage starts from scratch: the owner of a session the restart
+                    // closes is charged its whole cost again, its tasks' time and its fee as of
+                    // the last checkpoint. Not when only this machine restarts
+                    // (reconfiguration): it inherits the usage, charges included. Billing (the
+                    // fee in the DB) stays as is either way.
                     if s.closed_at.is_none()
+                        && only.is_none()
                         && let Ok(machine) = machine_map.find_machine_mut(machine_id)
                     {
-                        machine.record_closed_session(session.config.owner_id, session.consumed);
+                        let task_time = Duration::from_millis(s.task_time_ms.max(0) as u64);
+                        machine
+                            .charge_session_owner(session.config.owner_id, task_time + session.fee);
                     }
                     session.set_restored_closed(opened_at, closed_at, &s.owner, user_map);
                     session_map.insert(session);
@@ -320,15 +332,13 @@ impl Core {
                         panic!("Invalid session id");
                     })
                 });
-                let project_id = t.project_id.map(|id| {
-                    ProjectId::try_from(id).unwrap_or_else(|_| {
-                        tracing::error!(
-                            %task_id,
-                            raw_project_id = id,
-                            "invalid project id on task during restore"
-                        );
-                        panic!("Invalid project id");
-                    })
+                let project_id = ProjectId::try_from(t.project_id).unwrap_or_else(|_| {
+                    tracing::error!(
+                        %task_id,
+                        raw_project_id = t.project_id,
+                        "invalid project id on task during restore"
+                    );
+                    panic!("Invalid project id");
                 });
                 // Rows predating per-task limits have no `time_limit_ms`: use the machine's
                 // default (an unknown machine never runs the task, so the value is moot).
@@ -356,7 +366,7 @@ impl Core {
                         task.set_started_at(started_at);
                     }
                     if let Ok(machine) = machine_map.find_machine_mut(machine_id) {
-                        machine.record_new_task_in_backend(task.config());
+                        machine.record_new_task_in_backend(task_id, task.config());
                         resume_tasks
                             .entry(machine_id)
                             .or_default()
@@ -518,7 +528,7 @@ impl Core {
     pub(crate) fn insert_machine(
         &mut self,
         machine_id: MachineId,
-        config: MachineConfiguration,
+        config: MachineConfig,
     ) -> UnboundedReceiver<FromBackendMessage> {
         let (machine, backend_receiver) = create_machine(machine_id, config);
         self.machine_map.insert(machine);
@@ -552,7 +562,12 @@ impl Core {
     }
 
     pub(crate) fn validate_session_config(&self, config: &SessionConfig) -> crate::Result<()> {
-        self.check_session_params(config.machine_id, config.project_id, config.time_limit)?;
+        self.check_session_params(
+            config.machine_id,
+            config.project_id,
+            config.time_limit,
+            config.share_type,
+        )?;
         self.check_session_owner_limit(config.owner_id)
     }
 
@@ -563,8 +578,9 @@ impl Core {
         machine_id: MachineId,
         project_id: ProjectId,
         time_limit: Duration,
+        share_type: SessionShareType,
     ) -> crate::Result<()> {
-        self.check_session_params(machine_id, project_id, time_limit)?;
+        self.check_session_params(machine_id, project_id, time_limit, share_type)?;
         self.check_item_limit(owner, self.user_map.find_by_name(owner))
     }
 
@@ -573,9 +589,39 @@ impl Core {
         machine_id: MachineId,
         project_id: ProjectId,
         time_limit: Duration,
+        share_type: SessionShareType,
     ) -> crate::Result<()> {
         let machine = self.machine_map.find_machine(machine_id)?;
         machine.check_not_suspended()?;
+        let config = machine.config();
+        match share_type {
+            SessionShareType::Exclusive if !config.allow_exclusive_sessions => {
+                return Err(RunnerError::ExclusiveSessionsNotAllowed(
+                    config.name.clone(),
+                ));
+            }
+            SessionShareType::Exclusive => {}
+            SessionShareType::Shared(_) if !config.allow_shared_sessions => {
+                return Err(RunnerError::SharedSessionsNotAllowed(config.name.clone()));
+            }
+            SessionShareType::Shared(share) => {
+                let allowed = config.shared_sessions;
+                if !allowed.allows(share.per_mille()) {
+                    return Err(RunnerError::SessionShareNotAllowed {
+                        machine: config.name.clone(),
+                        share: share.per_mille(),
+                        allowed,
+                    });
+                }
+            }
+        }
+        if time_limit < config.min_session_time {
+            return Err(RunnerError::SessionDurationBelowLimit {
+                machine: config.name.clone(),
+                limit: config.min_session_time,
+                requested: time_limit,
+            });
+        }
         let limit = machine.config().max_session_time;
         if time_limit > limit {
             return Err(RunnerError::SessionDurationExceedsLimit {
@@ -591,7 +637,7 @@ impl Core {
         if !project.active {
             return Err(RunnerError::ProjectNotActive(project.name.clone()));
         }
-        if !project.has_time_for(time_limit) {
+        if !project.has_time_for(machine.config().session_budget(share_type, time_limit)) {
             return Err(RunnerError::ProjectLimitExceeded(project.name.clone()));
         }
         Ok(())
@@ -614,15 +660,12 @@ impl Core {
                 machine.config().name.clone(),
             ));
         }
-        if let Some(s_id) = config.parent.session_id() {
-            match machine.running_session_id() {
-                Some(id) if id == s_id => {}
-                _ => return Err(RunnerError::NonRunningSession(s_id)),
-            }
-        }
-        if let Some(project_id) = config.parent.project_id()
-            && let Some(project) = self.project_map.find_project(project_id)
+        if let Some(s_id) = config.parent.session_id()
+            && !machine.is_running_session_id(s_id)
         {
+            return Err(RunnerError::NonRunningSession(s_id));
+        }
+        if let Some(project) = self.project_map.find_project(config.parent.project_id()) {
             if !project.active {
                 return Err(RunnerError::ProjectNotActive(project.name.clone()));
             }
@@ -754,7 +797,7 @@ impl Core {
         let project = task
             .config()
             .parent
-            .project_id()
+            .pool_project_id()
             .and_then(|pid| self.project_map.find_project(pid))
             .map(|p| p.name.clone());
         Some(TaskInfo::build(
@@ -765,6 +808,31 @@ impl Core {
             &self.user_map,
             &self.notifiers,
         ))
+    }
+
+    /// The project a task of `kind` in session `session_id` on machine `machine_id` is billed
+    /// to: the session's. Fails like `validate_task_config` would, in the same order, if the
+    /// machine refuses the task or the session isn't open on it.
+    pub fn session_task_project(
+        &self,
+        machine_id: MachineId,
+        kind: TaskKind,
+        session_id: SessionId,
+    ) -> crate::Result<ProjectId> {
+        let machine = self.machine_map.find_machine(machine_id)?;
+        machine.check_not_suspended()?;
+        if kind == TaskKind::Pulse && !machine.config().pulse_access {
+            return Err(RunnerError::PulseAccessDenied(
+                machine.config().name.clone(),
+            ));
+        }
+        if !machine.is_running_session_id(session_id) {
+            return Err(RunnerError::NonRunningSession(session_id));
+        }
+        self.session_map
+            .find_session(session_id)
+            .map(|s| s.config.project_id)
+            .ok_or(RunnerError::NonRunningSession(session_id))
     }
 
     pub fn session_info(&self, session_id: SessionId) -> Option<SessionInfo> {
@@ -884,25 +952,10 @@ fn keep_restored_task(task_map: &mut TaskMap, user_map: &mut UserMap, user_name:
 
 fn create_machine(
     machine_id: MachineId,
-    m: MachineConfiguration,
+    config: MachineConfig,
 ) -> (Machine, UnboundedReceiver<FromBackendMessage>) {
-    let (backend, backend_receiver) = create_backend(&m.backend);
-    let machine = Machine::new(
-        machine_id,
-        MachineConfig {
-            name: m.name,
-            queue_size: m.queue_size,
-            decay_half_time: Duration::from_millis(m.decay_half_time_ms),
-            limit_check_interval: Duration::from_millis(m.limit_check_interval_ms as u64),
-            max_session_time: Duration::from_millis(m.max_session_time_ms),
-            default_task_time_limit: Duration::from_millis(m.default_task_time_limit_ms),
-            max_task_time_limit: Duration::from_millis(m.max_task_time_limit_ms),
-            max_clock_skew: Duration::from_millis(m.max_clock_skew_ms),
-            pulse_access: m.pulse_access,
-            backend: m.backend,
-        },
-        backend,
-    );
+    let (backend, backend_receiver) = create_backend(&config.backend);
+    let machine = Machine::new(machine_id, config, backend);
     (machine, backend_receiver)
 }
 

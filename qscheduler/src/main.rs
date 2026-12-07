@@ -1,6 +1,7 @@
 use clap::Parser;
 use runner::config::{
-    DEFAULT_MAX_USER_ACTIVE_ITEMS, DEFAULT_QUEUE_SIZE, MachineConfiguration, NotifierConfiguration,
+    DEFAULT_MAX_USER_ACTIVE_ITEMS, MachineConfiguration, NotifierConfiguration,
+    SharedSessionsSettings,
 };
 use runner::error::RunnerError;
 use runner::{BackendConfig, IqmBackendConfig};
@@ -131,47 +132,89 @@ struct MachineRemoveArgs {
     force: bool,
 }
 
+/// Options left out are not stored: the machine follows the defaults of the running version, also
+/// when they change in a later one.
 #[derive(Parser)]
 struct MachineConfigArgs {
     /// Machine name
     name: String,
 
-    /// Maximum number of queued tasks
-    #[arg(long, default_value_t = DEFAULT_QUEUE_SIZE)]
-    queue_size: usize,
+    /// Maximum number of queued tasks [default: 4]
+    #[arg(long)]
+    queue_size: Option<usize>,
     /// How often session consumption is stored into DB and task time limits are checked.
-    #[arg(long, value_parser = parse_human_time, default_value = "2s")]
-    limit_check_interval: Duration,
+    /// [default: 2s]
+    #[arg(long, value_parser = parse_human_time)]
+    limit_check_interval: Option<Duration>,
+
+    /// Minimum duration a session on this machine may request. Sessions requesting
+    /// shorter are rejected at submit time. [default: 10m]
+    #[arg(long, value_parser = parse_human_time)]
+    min_session_time: Option<Duration>,
 
     /// Maximum duration a session on this machine may request. Sessions requesting
-    /// longer are rejected at submit time.
-    #[arg(long, value_parser = parse_human_time, default_value = "2h")]
-    max_session_time: Duration,
+    /// longer are rejected at submit time. [default: 2h]
+    #[arg(long, value_parser = parse_human_time)]
+    max_session_time: Option<Duration>,
 
     /// Execution time limit for tasks submitted without an explicit `time_limit_ms`.
-    /// Counted from when the backend starts running the task.
-    #[arg(long, value_parser = parse_human_time, default_value = "15m")]
-    default_task_time_limit: Duration,
+    /// Counted from when the backend starts running the task. [default: 3m]
+    #[arg(long, value_parser = parse_human_time)]
+    default_task_time_limit: Option<Duration>,
 
     /// Maximum time limit a task may ask for; tasks asking for more are rejected at submit time.
-    /// `--default-task-time-limit` must not exceed it.
-    #[arg(long, value_parser = parse_human_time, default_value = "15m")]
-    max_task_time_limit: Duration,
+    /// `--default-task-time-limit` must not exceed it. [default: 3m]
+    #[arg(long, value_parser = parse_human_time)]
+    max_task_time_limit: Option<Duration>,
 
     /// Maximum assumed skew between this host's clock and the backend's. Running tasks' time
     /// is estimated so that it never exceeds the true time as long as the backend's clock
-    /// lags ours by at most this much.
-    #[arg(long, value_parser = parse_human_time, default_value = "4s")]
-    max_clock_skew: Duration,
+    /// lags ours by at most this much. [default: 4s]
+    #[arg(long, value_parser = parse_human_time)]
+    max_clock_skew: Option<Duration>,
 
     /// Time after which a user's accumulated fair share usage drops to half; at least 1ms. A
-    /// longer time makes past usage count against a user for longer.
-    #[arg(long, value_parser = parse_human_time, default_value = "90m")]
-    decay_half_time: Duration,
+    /// longer time makes past usage count against a user for longer. [default: 90m]
+    #[arg(long, value_parser = parse_human_time)]
+    decay_half_time: Option<Duration>,
 
     /// Allow pulse-level tasks (`kind=pulse`, e.g. IQM Pulla `RunDefinition`s) on this machine
+    /// [default: false]
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pulse_access: Option<bool>,
+
+    /// Allow exclusive sessions on this machine [default: false]
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    exclusive_sessions: Option<bool>,
+
+    /// Allow shared sessions on this machine [default: false]
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    shared_sessions: Option<bool>,
+
+    /// Smallest share a shared session may ask for, in thousandths of the machine (0 = no
+    /// minimum besides `--session-share-step`). [default: 0]
     #[arg(long)]
-    pulse_access: bool,
+    min_session_share: Option<u16>,
+
+    /// Largest share a shared session may ask for, in thousandths of the machine (1000 = all of
+    /// it). [default: 1000]
+    #[arg(long)]
+    max_session_share: Option<u16>,
+
+    /// Shares of shared sessions must be multiples of this, in thousandths of the machine; so
+    /// must `--min-session-share` and `--max-session-share`. [default: 100]
+    #[arg(long)]
+    session_share_step: Option<u16>,
+
+    /// Fraction of its unused time an exclusive session pays for, on top of its tasks' own
+    /// time (1 = the whole time it's open). [default: 1]
+    #[arg(long)]
+    exclusive_session_alpha: Option<f64>,
+
+    /// Fraction of its reserved but unused share a shared session pays for, on top of its
+    /// tasks' own time. [default: 0.3]
+    #[arg(long)]
+    shared_session_alpha: Option<f64>,
 
     #[clap(subcommand)]
     backend: MachineBackendArgs,
@@ -179,16 +222,27 @@ struct MachineConfigArgs {
 
 impl MachineConfigArgs {
     pub fn into_machine_configuration(self) -> MachineConfiguration {
+        let ms = |time: Option<Duration>| time.map(|t| t.as_millis() as u64);
         MachineConfiguration {
             name: self.name,
             queue_size: self.queue_size,
-            limit_check_interval_ms: self.limit_check_interval.as_millis() as u32,
-            max_session_time_ms: self.max_session_time.as_millis() as u64,
-            default_task_time_limit_ms: self.default_task_time_limit.as_millis() as u64,
-            max_task_time_limit_ms: self.max_task_time_limit.as_millis() as u64,
-            max_clock_skew_ms: self.max_clock_skew.as_millis() as u64,
-            decay_half_time_ms: self.decay_half_time.as_millis() as u64,
+            limit_check_interval_ms: self.limit_check_interval.map(|t| t.as_millis() as u32),
+            min_session_time_ms: ms(self.min_session_time),
+            max_session_time_ms: ms(self.max_session_time),
+            default_task_time_limit_ms: ms(self.default_task_time_limit),
+            max_task_time_limit_ms: ms(self.max_task_time_limit),
+            max_clock_skew_ms: ms(self.max_clock_skew),
+            decay_half_time_ms: ms(self.decay_half_time),
             pulse_access: self.pulse_access,
+            allow_exclusive_sessions: self.exclusive_sessions,
+            exclusive_session_alpha: self.exclusive_session_alpha,
+            allow_shared_sessions: self.shared_sessions,
+            shared_sessions: SharedSessionsSettings {
+                min_share: self.min_session_share,
+                max_share: self.max_session_share,
+                share_step: self.session_share_step,
+                alpha: self.shared_session_alpha,
+            },
             backend: self.backend.into_config(),
         }
     }

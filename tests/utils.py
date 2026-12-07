@@ -4,9 +4,11 @@ import socket
 import subprocess
 import time
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
 from urllib.parse import quote, urlencode
 
+import psycopg2
 import requests
 
 OK_OUTCOME = {"type": "Ok"}
@@ -90,6 +92,8 @@ class Config:
     queue_size: int = 2
     # In seconds, as are `limit_check_interval` and the task time limits.
     max_session_time: int | None = None
+    # Not the service's default (10 minutes), so tests can use short sessions.
+    min_session_time: int | None = 0
     limit_check_interval: int | None = None
     default_task_time_limit: int | None = None
     max_task_time_limit: int | None = None
@@ -104,8 +108,20 @@ class Config:
     # Limit of the total size of a user's active payloads (`--max-user-active-payload`, e.g. "1M").
     max_user_active_payload: str | None = None
     pulse_access: bool = False
+    # `--exclusive-sessions`; allowed in tests, unlike by the service's default.
+    allow_exclusive_sessions: bool | None = True
+    # (min, max, step) of shared session shares in thousandths; None: shared sessions not allowed.
+    shared_sessions: tuple[int, int, int] | None = None
+    # `--exclusive-session-alpha` / `--shared-session-alpha`; None: the default.
+    exclusive_session_alpha: float | None = None
+    shared_session_alpha: float | None = None
     # Bearer token of the admin endpoints; None starts the service without it.
     admin_token: str | None = ADMIN_TOKEN
+
+
+# Settings `api_add_machine` and `api_update_machine` add to the given ones, matching `Config`:
+# the service allows no sessions by default, and none this short.
+TEST_MACHINE_SETTINGS = {"allow_exclusive_sessions": True, "min_session_time_ms": 0}
 
 
 class QScheduler:
@@ -164,6 +180,8 @@ class QScheduler:
             TEST_MACHINE_NAME,
             f"--queue-size={self.cfg.queue_size}",
         ]
+        if self.cfg.min_session_time is not None:
+            args.append(f"--min-session-time={self.cfg.min_session_time}s")
         if self.cfg.max_session_time is not None:
             args.append(f"--max-session-time={self.cfg.max_session_time}s")
         if self.cfg.limit_check_interval is not None:
@@ -178,6 +196,21 @@ class QScheduler:
             args.append(f"--decay-half-time={self.cfg.decay_half_time}")
         if self.cfg.pulse_access:
             args.append("--pulse-access")
+        if self.cfg.allow_exclusive_sessions is not None:
+            allow = str(self.cfg.allow_exclusive_sessions).lower()
+            args.append(f"--exclusive-sessions={allow}")
+        if self.cfg.shared_sessions is not None:
+            min_share, max_share, step = self.cfg.shared_sessions
+            args += [
+                "--shared-sessions",
+                f"--min-session-share={min_share}",
+                f"--max-session-share={max_share}",
+                f"--session-share-step={step}",
+            ]
+        if self.cfg.exclusive_session_alpha is not None:
+            args.append(f"--exclusive-session-alpha={self.cfg.exclusive_session_alpha}")
+        if self.cfg.shared_session_alpha is not None:
+            args.append(f"--shared-session-alpha={self.cfg.shared_session_alpha}")
         args += self.backend.machine_args()
         subprocess.run(
             args,
@@ -472,8 +505,11 @@ class QScheduler:
         project: str = TEST_PROJECT,
         owner: str = TEST_USER,
         notify: str | None = None,
+        share: int | str | None = None,
         expect_error: int | None = None,
     ):
+        """`share`: thousandths of the machine for a shared session, or "exclusive"; None
+        leaves it out (exclusive)."""
         msg = {
             "machine": machine,
             "time_limit_ms": time_limit * 1_000,
@@ -482,6 +518,8 @@ class QScheduler:
         }
         if notify is not None:
             msg["notify"] = notify
+        if share is not None:
+            msg["share"] = share
         r = requests.post(self.url("sessions"), params=msg, timeout=5)
         if expect_error is not None:
             assert r.status_code == expect_error, (
@@ -587,8 +625,31 @@ class QScheduler:
             f"Expected session {session_id} to be open, got {state!r}"
         )
 
-    def wait_for_session_open(self, task_id: int):
-        self.wait_for_session_state(task_id, "open")
+    def wait_for_session_open(self, session_id: int):
+        """Waits until the session is open, and its opening is in the DB: the API reports it
+        open a bit before, and a crash in between restores it as never opened."""
+        self.wait_for_session_state(session_id, "open")
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                # `closing`: a psycopg2 connection's own `with` doesn't close it.
+                with (
+                    closing(psycopg2.connect(self.database_url)) as conn,
+                    conn.cursor() as cur,
+                ):
+                    cur.execute(
+                        "SELECT opened_at IS NOT NULL FROM sessions WHERE id = %s",
+                        [session_id],
+                    )
+                    if cur.fetchone()[0]:
+                        return
+            # Out of connections while the suite runs in parallel: try again.
+            except psycopg2.OperationalError:
+                pass
+            assert time.monotonic() < deadline, (
+                f"Session {session_id}: open, but not in the DB after 5s"
+            )
+            time.sleep(POLL_INTERVAL)
 
     def wait_for_session_closed(self, task_id: int):
         self.wait_for_session_state(task_id, "closed")
@@ -767,8 +828,16 @@ class QScheduler:
         return self.admin_request("GET", f"machine/{name}").json()
 
     def api_add_machine(
-        self, name: str, backend: dict | None = None, expect_status=201, **settings
+        self,
+        name: str,
+        backend: dict | None = None,
+        expect_status=201,
+        test_settings=True,
+        **settings,
     ):
+        """Without `test_settings`, only the given `settings` are sent."""
+        if test_settings:
+            settings = {**TEST_MACHINE_SETTINGS, **settings}
         body = {"name": name, "backend": backend or {"type": "test"}, **settings}
         return self.admin_request(
             "POST", "machines", expect_status=expect_status, json=body
@@ -779,8 +848,12 @@ class QScheduler:
         name: str = TEST_MACHINE_NAME,
         backend: dict | None = None,
         expect_status=200,
+        test_settings=True,
         **settings,
     ):
+        """Without `test_settings`, only the given `settings` are sent."""
+        if test_settings:
+            settings = {**TEST_MACHINE_SETTINGS, **settings}
         body = {"backend": backend or {"type": "test"}, **settings}
         return self.admin_request(
             "PUT", f"machine/{name}", expect_status=expect_status, json=body

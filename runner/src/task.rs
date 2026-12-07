@@ -188,36 +188,52 @@ impl TaskKind {
     }
 }
 
+/// What a task belongs to. Every task is billed to a project; a task inside a session to the
+/// session's.
 pub enum TaskParent {
-    Session(SessionId),
+    Session {
+        session_id: SessionId,
+        project_id: ProjectId,
+    },
     Project(ProjectId),
 }
 
 impl TaskParent {
-    pub fn new(session_id: Option<SessionId>, project_id: Option<ProjectId>) -> Self {
-        assert_ne!(session_id.is_some(), project_id.is_some());
-        if let Some(session_id) = session_id {
-            TaskParent::Session(session_id)
-        } else if let Some(project_id) = project_id {
-            TaskParent::Project(project_id)
-        } else {
-            unreachable!()
+    /// A task in session `session_id` if given (`project_id` is then the session's project),
+    /// otherwise a task of the pool.
+    pub fn new(session_id: Option<SessionId>, project_id: ProjectId) -> Self {
+        match session_id {
+            Some(session_id) => TaskParent::Session {
+                session_id,
+                project_id,
+            },
+            None => TaskParent::Project(project_id),
         }
     }
 
     #[inline]
     pub fn session_id(&self) -> Option<SessionId> {
         match self {
-            TaskParent::Session(s) => Some(*s),
+            TaskParent::Session { session_id, .. } => Some(*session_id),
             TaskParent::Project(_) => None,
         }
     }
 
+    /// The project the task is billed to.
     #[inline]
-    pub fn project_id(&self) -> Option<ProjectId> {
+    pub fn project_id(&self) -> ProjectId {
         match self {
-            TaskParent::Project(p) => Some(*p),
-            TaskParent::Session(_) => None,
+            TaskParent::Session { project_id, .. } | TaskParent::Project(project_id) => *project_id,
+        }
+    }
+
+    /// The project of a task outside a session, as the API reports it: a task inside a session
+    /// reports its session instead.
+    #[inline]
+    pub fn pool_project_id(&self) -> Option<ProjectId> {
+        match self {
+            TaskParent::Project(project_id) => Some(*project_id),
+            TaskParent::Session { .. } => None,
         }
     }
 }
@@ -241,7 +257,12 @@ impl Debug for TaskConfig {
         f.field("machine_id", &self.machine_id);
         match self.parent {
             TaskParent::Project(project_id) => f.field("parent", &project_id),
-            TaskParent::Session(session_id) => f.field("session", &session_id),
+            TaskParent::Session {
+                session_id,
+                project_id,
+            } => f
+                .field("session", &session_id)
+                .field("project", &project_id),
         };
         f.field("user_id", &self.user_id);
         f.field("kind", &self.kind);
@@ -435,10 +456,6 @@ impl TaskMap {
 
     pub fn find_task(&self, task_id: TaskId) -> Option<&Task> {
         self.0.get(&task_id)
-    }
-
-    pub fn find_task_mut(&mut self, task_id: TaskId) -> Option<&mut Task> {
-        self.0.get_mut(&task_id)
     }
 
     pub fn insert(&mut self, task: Task) {

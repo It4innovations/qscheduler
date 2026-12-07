@@ -136,7 +136,13 @@ pub(crate) async fn create_task(
     .map_err(submit_error)?;
     let task = create_task_config(&state.core_ref, params, &headers, body)
         .await
-        .map_err(|e| client_error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+        .map_err(|e| match e {
+            // Found while resolving a session task's project: keep the submission's status.
+            RunnerError::MachineSuspended { .. } | RunnerError::MachineUnavailable(_) => {
+                submit_error(e)
+            }
+            e => client_error(StatusCode::UNPROCESSABLE_ENTITY, e),
+        })?;
     tracing::debug!(task_config=?task, "new task");
     let task_id = submit_task(&state.core_ref, task)
         .await
@@ -200,10 +206,14 @@ async fn create_task_config(
         .map(SessionId::try_from)
         .transpose()
         .map_err(|_| RunnerError::GenericError("Invalid session_id".to_string()))?;
-    let project_id = if let Some(name) = params.project {
-        Some(get_project_id_by_name(core_ref, &name).await?)
-    } else {
-        None
+    // A task inside a session is billed to the session's project.
+    let project_id = match (session_id, params.project) {
+        (Some(session_id), _) => core_ref
+            .lock()
+            .unwrap()
+            .session_task_project(machine_id, kind, session_id)?,
+        (None, Some(name)) => get_project_id_by_name(core_ref, &name).await?,
+        (None, None) => unreachable!("checked above"),
     };
     // Last, so a request rejected above doesn't create the user.
     let user_id = get_or_create_user(core_ref, &params.user).await?;

@@ -113,7 +113,7 @@
         ]
       },
       "put": {
-        "summary": "Replace a machine's configuration (fields omitted from the body get their default values).\nThe machine is restarted with the new configuration, as on a service restart: queued tasks\nand sessions are kept, tasks already handed to the backend are re-attached, and an open\nsession is closed (its unfinished tasks are cancelled). New tasks and sessions are rejected\nwith HTTP 409 while the restart is in progress.",
+        "summary": "Replace a machine's configuration (settings omitted from the body are unset\nand follow the service's defaults).\nThe machine is restarted with the new configuration, as on a service restart: queued tasks\nand sessions are kept, tasks already handed to the backend are re-attached, and an open\nsession is closed (its unfinished tasks are cancelled). New tasks and sessions are rejected\nwith HTTP 409 while the restart is in progress.",
         "operationId": "update_machine_handler",
         "parameters": [
           {
@@ -852,7 +852,8 @@
     },
     "/sessions": {
       "post": {
-        "summary": "Create a session — a time-bounded, exclusive reservation of one machine for one project.\nThe session waits in the machine's queue until it opens; while it is open, tasks are\nsubmitted into it with `POST /tasks?session_id=…`. The project and the owner are charged the\ntime the session is open; the users of tasks in the session are not charged for those tasks.\nTasks in the session are cancelled when the session closes.",
+        "summary": "Create a session — a time-bounded reservation of one machine, or of a share of it, for one\nproject. The session waits in the machine's queue until it opens; while it is open, tasks are\nsubmitted into it with `POST /tasks?session_id=…`. Tasks in the session are cancelled when\nthe session closes.",
+        "description": "Billing: every task in the session is billed its own execution time to the project and to\nthe task's user, like a task outside a session. On top of that, the project and the owner are\nbilled the session's fee for the capacity it reserved but didn't use,\n`alpha * max(0, share * open_time - task_time)` (`fee_ms` in the session's info; `share` is 1\nfor an exclusive session, `alpha` a machine setting). Time a task spends running counts as\nused, so it's never billed both as the task's time and as fee. The project must have room\nfor `max(1, alpha) * share * time_limit` when the session is created: what the session costs\nif its tasks use at most its share.",
         "operationId": "create_session_handler",
         "parameters": [
           {
@@ -867,7 +868,7 @@
           {
             "name": "project",
             "in": "query",
-            "description": "Name of the project the session's time is charged to.",
+            "description": "Name of the project the session's fee and its tasks are billed to.",
             "required": true,
             "schema": {
               "type": "string"
@@ -876,7 +877,7 @@
           {
             "name": "owner",
             "in": "query",
-            "description": "Name of the user owning the session, who is charged the time the session is open.",
+            "description": "Name of the user owning the session, who is billed the session's fee.",
             "required": true,
             "schema": {
               "type": "string"
@@ -885,12 +886,21 @@
           {
             "name": "time_limit_ms",
             "in": "query",
-            "description": "Session lifetime in milliseconds, at most the machine's `max_session_time_ms`.",
+            "description": "Session lifetime in milliseconds, from the machine's `min_session_time_ms` to its\n`max_session_time_ms`.",
             "required": true,
             "schema": {
               "type": "integer",
               "format": "int64",
               "minimum": 0
+            }
+          },
+          {
+            "name": "share",
+            "in": "query",
+            "description": "How the session holds the machine. `exclusive` (the default): the whole machine, and\nnothing else runs while the session is open, even when it has no work. A number: a\nshared session reserving that many thousandths of the machine (1000 = all of it), which\nothers use while the session has no work. The machine's `allow_exclusive_sessions`,\n`allow_shared_sessions` and `shared_sessions` settings say which are allowed.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SessionShareInfo"
             }
           },
           {
@@ -917,7 +927,7 @@
             }
           },
           "402": {
-            "description": "The project has exceeded its time limit, or the project is not active."
+            "description": "The project has less time left than `max(1, alpha) * share * time_limit` (the session's cost if its tasks use at most its share; `share` is 1 for an exclusive session, `alpha` the machine's setting for the session's kind), or the project is not active."
           },
           "404": {
             "description": "Unknown `machine`."
@@ -926,7 +936,7 @@
             "description": "The machine is suspended (the body contains the suspension message), or is being reconfigured or removed."
           },
           "422": {
-            "description": "Unknown `project` or `notify`, `owner` longer than 250 characters, or `time_limit_ms` exceeds the machine's `max_session_time_ms`."
+            "description": "Unknown `project` or `notify`, `owner` longer than 250 characters, `time_limit_ms` is below the machine's `min_session_time_ms` or exceeds its `max_session_time_ms`, or `share` is invalid or not allowed by the machine's `allow_exclusive_sessions` / `allow_shared_sessions` / `shared_sessions`."
           },
           "429": {
             "description": "The owner has reached the service's limit of active items: tasks not yet finished, failed, or cancelled, plus sessions not yet closed. Try again once some of them have ended."
@@ -1317,7 +1327,7 @@
     "/users/{name}/consumption": {
       "get": {
         "summary": "Get the time consumed by a user, per project and machine, sorted by project and machine.",
-        "description": "A user is charged the time of the sessions it owns and the execution time of its tasks outside\na session; tasks inside a session are not charged to their user. Finished tasks and\ncheckpointed session time are included, while running tasks are included only once they\nfinish. Removing a machine removes its entries. A combination the user has not consumed any\ntime on is not listed.",
+        "description": "A user is charged the execution time of its tasks, inside a session or not, and the fees of\nthe sessions it owns. Running tasks are included only once they finish. `consumed_ms` never\ndecreases: an open session's fee, which may still drop, is reported in `unsettled_ms` (as of\nits last checkpoint) until the session closes. Removing a machine removes its entries. A\ncombination the user has not consumed any time on is not listed.\n\nA project's `consumed_ms` already includes the current fees of its open sessions (it never\ndecreases either: a fee drops only when a task's at least as long time is billed to the same\nproject), i.e. what its users have in `unsettled_ms`.",
         "operationId": "get_user_consumption_handler",
         "parameters": [
           {
@@ -1581,27 +1591,29 @@
           "secs_since_decay",
           "suspended",
           "unavailable",
+          "running_sessions",
+          "pool",
           "users"
         ],
         "properties": {
           "name": {
             "type": "string"
           },
+          "pool": {
+            "$ref": "#/components/schemas/DebugPoolState",
+            "description": "The pool (tasks outside sessions) as a candidate for the machine next to the open\nsessions."
+          },
           "queue_size": {
             "type": "integer",
             "description": "Maximum number of tasks handed to the backend at once.",
             "minimum": 0
           },
-          "running_session": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/DebugRunningSession",
-                "description": "The open session, if any."
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "running_sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DebugRunningSession"
+            },
+            "description": "The open sessions, oldest first."
           },
           "secs_since_decay": {
             "type": "number",
@@ -1622,6 +1634,51 @@
               "$ref": "#/components/schemas/DebugUserState"
             },
             "description": "Users the machine holds fair-share state for, sorted by name."
+          }
+        }
+      },
+      "DebugPoolState": {
+        "type": "object",
+        "description": "The pool as a candidate for the machine.",
+        "required": [
+          "weight",
+          "vtime_s",
+          "vtime_pending_s",
+          "tasks_in_backend",
+          "queued_tasks",
+          "blocked"
+        ],
+        "properties": {
+          "blocked": {
+            "type": "boolean",
+            "description": "No pool task is sent: the backend drains for the exclusive session next in line."
+          },
+          "queued_tasks": {
+            "type": "integer",
+            "description": "Number of queued pool tasks.",
+            "minimum": 0
+          },
+          "tasks_in_backend": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of pool tasks in the backend.",
+            "minimum": 0
+          },
+          "vtime_pending_s": {
+            "type": "number",
+            "format": "double",
+            "description": "The part of `vtime_s` that is predictions for tasks still in the backend."
+          },
+          "vtime_s": {
+            "type": "number",
+            "format": "double",
+            "description": "Virtual runtime, like a session's; stays 0 while no session is open."
+          },
+          "weight": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Thousandths of the machine not taken by open sessions with work.",
+            "minimum": 0
           }
         }
       },
@@ -1672,12 +1729,22 @@
       },
       "DebugRunningSession": {
         "type": "object",
-        "description": "The session currently open on a machine.",
+        "description": "A session open on a machine.",
         "required": [
           "id",
+          "share",
+          "vtime_s",
+          "vtime_pending_s",
+          "average_task_time_s",
+          "tasks_in_backend",
           "queue"
         ],
         "properties": {
+          "average_task_time_s": {
+            "type": "number",
+            "format": "double",
+            "description": "Predicted execution time of the session's next task, in seconds."
+          },
           "id": {
             "type": "integer",
             "format": "int64",
@@ -1691,6 +1758,26 @@
               "minimum": 0
             },
             "description": "IDs of the session's tasks waiting to be handed to the backend, in order."
+          },
+          "share": {
+            "$ref": "#/components/schemas/SessionShareInfo",
+            "description": "Thousandths of the machine for a shared session, or `\"exclusive\"`."
+          },
+          "tasks_in_backend": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of the session's tasks in the backend.",
+            "minimum": 0
+          },
+          "vtime_pending_s": {
+            "type": "number",
+            "format": "double",
+            "description": "The part of `vtime_s` that is predictions for tasks still in the backend."
+          },
+          "vtime_s": {
+            "type": "number",
+            "format": "double",
+            "description": "Virtual runtime: backend time received over the share, in seconds of the whole machine.\nOf the candidates with work, the lowest goes next."
           }
         }
       },
@@ -1757,6 +1844,13 @@
           }
         }
       },
+      "ExclusiveShare": {
+        "type": "string",
+        "description": "The `share` of an exclusive session.",
+        "enum": [
+          "exclusive"
+        ]
+      },
       "HealthStatus": {
         "type": "object",
         "required": [
@@ -1809,20 +1903,31 @@
       },
       "MachineResponse": {
         "type": "object",
-        "description": "A machine's configuration; the fields mean the same as in `MachineSettings`.",
+        "description": "A machine's configuration in effect, with defaults filled in for the settings that are not\nset; the fields mean the same as in `MachineSettings`.",
         "required": [
           "name",
           "queue_size",
           "limit_check_interval_ms",
+          "min_session_time_ms",
           "max_session_time_ms",
           "default_task_time_limit_ms",
           "max_task_time_limit_ms",
           "max_clock_skew_ms",
           "decay_half_time_ms",
           "pulse_access",
+          "allow_exclusive_sessions",
+          "exclusive_session_alpha",
+          "allow_shared_sessions",
+          "shared_sessions",
           "backend"
         ],
         "properties": {
+          "allow_exclusive_sessions": {
+            "type": "boolean"
+          },
+          "allow_shared_sessions": {
+            "type": "boolean"
+          },
           "backend": {
             "$ref": "#/components/schemas/BackendResponse"
           },
@@ -1835,6 +1940,10 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "exclusive_session_alpha": {
+            "type": "number",
+            "format": "double"
           },
           "limit_check_interval_ms": {
             "type": "integer",
@@ -1856,6 +1965,11 @@
             "format": "int64",
             "minimum": 0
           },
+          "min_session_time_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
           "name": {
             "type": "string"
           },
@@ -1865,6 +1979,10 @@
           "queue_size": {
             "type": "integer",
             "minimum": 0
+          },
+          "shared_sessions": {
+            "$ref": "#/components/schemas/SharedSessionsConfig",
+            "description": "Applies only if `allow_shared_sessions` is set."
           },
           "suspension": {
             "oneOf": [
@@ -1881,66 +1999,138 @@
       },
       "MachineSettings": {
         "type": "object",
-        "description": "A machine's configuration. Omitted fields get their default values.",
+        "description": "A machine's configuration. Fields omitted or `null` are not set: the machine follows the\nservice's defaults, also when they change in a later version.",
         "required": [
           "backend"
         ],
         "properties": {
+          "allow_exclusive_sessions": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether exclusive sessions may be created on this machine.",
+            "default": false
+          },
+          "allow_shared_sessions": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether shared sessions may be created on this machine.",
+            "default": false
+          },
           "backend": {
             "$ref": "#/components/schemas/BackendRequest"
           },
           "decay_half_time_ms": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
             "description": "Time after which a user's accumulated fair share usage drops to half, in milliseconds;\nmust be at least 1. Users with less recent usage go first, so a longer time makes past\nusage count against a user for longer.",
             "default": 5400000,
             "minimum": 1
           },
           "default_task_time_limit_ms": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
             "description": "Time limit of tasks submitted without an explicit `time_limit_ms`, in milliseconds. Must\nnot exceed `max_task_time_limit_ms`.",
-            "default": 900000,
+            "default": 180000,
+            "minimum": 0
+          },
+          "exclusive_session_alpha": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Fraction of its unused time an exclusive session pays for: besides its tasks' own time,\nit's billed `alpha * max(0, open_time - task_time)`, and charged the same in fair share.\n1 bills the whole time the session is open.",
+            "default": 1.0,
+            "maximum": 10,
             "minimum": 0
           },
           "limit_check_interval_ms": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int32",
             "description": "How often session time is stored into the DB and task and project time limits are\nchecked for running work, in milliseconds. After a crash, up to this much session time\nmay go uncharged.",
             "default": 2000,
             "minimum": 0
           },
           "max_clock_skew_ms": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
             "description": "Maximum assumed lag of the backend's clock behind ours, in milliseconds. Running tasks'\ntime is estimated so that it never exceeds the true time while the skew stays within\nthis bound, so time limits never fail a task early; the estimate may lag the true time\nby up to this amount (plus one poll interval), letting a task overrun its limit or its\nproject's budget slightly.",
             "default": 4000,
             "minimum": 0
           },
           "max_session_time_ms": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
             "description": "Maximum duration a session on this machine may request, in milliseconds. Sessions\nrequesting longer are rejected.",
             "default": 7200000,
             "minimum": 0
           },
           "max_task_time_limit_ms": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
             "description": "Maximum `time_limit_ms` a task may ask for, in milliseconds. Tasks asking for more are\nrejected; tasks already accepted keep their limit when this is lowered.",
-            "default": 900000,
+            "default": 180000,
+            "minimum": 0
+          },
+          "min_session_time_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Minimum duration a session on this machine may request, in milliseconds. Sessions\nrequesting shorter are rejected. Must not exceed `max_session_time_ms`.",
+            "default": 600000,
             "minimum": 0
           },
           "pulse_access": {
-            "type": "boolean",
+            "type": [
+              "boolean",
+              "null"
+            ],
             "description": "Whether pulse-level tasks (`kind=pulse`) may be submitted to this machine.",
             "default": false
           },
           "queue_size": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "description": "Maximum number of tasks submitted to the backend at once.",
             "default": 4,
             "minimum": 0
+          },
+          "shared_sessions": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SharedSessionsSettings",
+                "description": "The shares shared sessions may ask for and what they pay, if they are allowed."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -2006,6 +2196,7 @@
           "project",
           "owner",
           "time_limit_ms",
+          "share",
           "created_at"
         ],
         "properties": {
@@ -2027,7 +2218,15 @@
               "null"
             ],
             "format": "int64",
-            "description": "Milliseconds the session has been open, i.e. the time charged to its project and owner. Updated\nperiodically while the session is open, so it may appear before `closed_at`."
+            "description": "Milliseconds the session has been open. Not billed: see `fee_ms`. Updated periodically\nwhile the session is open, so it may appear before `closed_at`."
+          },
+          "fee_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Milliseconds billed to the session's project and owner for the capacity the session\nreserved but didn't use: `alpha * max(0, share * open_time - task_time)`, where `alpha`\nis a machine setting. The session's tasks are billed their own time on top of it. Updated\nperiodically while the session is open; it may drop when one of the session's tasks\nfinishes, by at most that task's time. Absent while zero."
           },
           "id": {
             "type": "integer",
@@ -2055,11 +2254,15 @@
           },
           "owner": {
             "type": "string",
-            "description": "Name of the user owning the session, who is charged the session's time."
+            "description": "Name of the user owning the session, who is billed the session's fee."
           },
           "project": {
             "type": "string",
-            "description": "Name of the project the session's time is charged to."
+            "description": "Name of the project the session's fee and its tasks are billed to."
+          },
+          "share": {
+            "$ref": "#/components/schemas/SessionShareInfo",
+            "description": "How the session holds the machine: thousandths of the machine for a shared session, or\n`\"exclusive\"`."
           },
           "state": {
             "$ref": "#/components/schemas/SessionStateKind"
@@ -2071,6 +2274,23 @@
           }
         }
       },
+      "SessionShareInfo": {
+        "oneOf": [
+          {
+            "type": "integer",
+            "title": "Shared",
+            "format": "int32",
+            "description": "A shared session: thousandths of the machine, 1 to 1000.",
+            "minimum": 0
+          },
+          {
+            "$ref": "#/components/schemas/ExclusiveShare",
+            "description": "An exclusive session.",
+            "title": "Exclusive"
+          }
+        ],
+        "description": "A session's `share` as the API reports it: thousandths of the machine for a shared session\n(1000 = the whole machine), or `\"exclusive\"`."
+      },
       "SessionStateKind": {
         "type": "string",
         "description": "The current state of a session, as a plain string (no embedded data).",
@@ -2079,6 +2299,88 @@
           "open",
           "closed"
         ]
+      },
+      "SharedSessionsConfig": {
+        "type": "object",
+        "description": "The shares a shared session on a machine may ask for, in thousandths of the machine (1000 =\nthe whole machine): from `min_share` to `max_share`, in steps of `share_step`.",
+        "required": [
+          "min_share",
+          "max_share",
+          "share_step",
+          "alpha"
+        ],
+        "properties": {
+          "alpha": {
+            "type": "number",
+            "format": "double"
+          },
+          "max_share": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "min_share": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "share_step": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "SharedSessionsSettings": {
+        "type": "object",
+        "description": "Which shares shared sessions may ask for, in thousandths of the machine (1000 = the whole\nmachine), and what they pay. They apply only if the machine allows shared sessions. Omitted\nor `null` fields follow the service's defaults.",
+        "properties": {
+          "alpha": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Fraction of its reserved but unused capacity a shared session pays for: it's billed\n`alpha * max(0, share * open_time - task_time)` on top of its tasks' own time, and charged\nthe same in fair share.",
+            "default": 0.3,
+            "maximum": 10,
+            "minimum": 0
+          },
+          "max_share": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Largest share a shared session may ask for. Below 1000, the rest of the machine is never\nreserved by a single shared session.",
+            "default": 1000,
+            "maximum": 1000,
+            "minimum": 1
+          },
+          "min_share": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Smallest share a shared session may ask for; 0 means no minimum besides `share_step`.",
+            "default": 0,
+            "maximum": 1000,
+            "minimum": 0
+          },
+          "share_step": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A share must be a multiple of this; `min_share` and `max_share` must be too. 1 allows any\nshare in the range.",
+            "default": 100,
+            "maximum": 1000,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
       },
       "SuspendCancel": {
         "type": "string",
@@ -2288,13 +2590,14 @@
         "required": [
           "project",
           "machine",
-          "consumed_ms"
+          "consumed_ms",
+          "unsettled_ms"
         ],
         "properties": {
           "consumed_ms": {
             "type": "integer",
             "format": "int64",
-            "description": "Confirmed time consumed, in milliseconds."
+            "description": "Time consumed, in milliseconds: the execution time of the user's finished tasks and the\nfinal fees of the closed sessions it owns. Never decreases."
           },
           "machine": {
             "type": "string",
@@ -2303,6 +2606,11 @@
           "project": {
             "type": "string",
             "description": "Name of the project the time was charged to."
+          },
+          "unsettled_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current fees of the open sessions the user owns, in milliseconds. Not yet in\n`consumed_ms`, as an open session's fee may still drop (when a task in the session\nfinishes, by at most that task's time). Moves to `consumed_ms` when the session closes.\n`consumed_ms + unsettled_ms` is the user's current consumption."
           }
         }
       }

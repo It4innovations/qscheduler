@@ -285,10 +285,10 @@ def _wait_db_session_closed(cur, session_id, timeout=5.0):
     raise TimeoutError(f"Session {session_id} not closed in DB after {timeout}s")
 
 
-def _db_session_and_owner_time(cur, session_id):
+def _db_session_fee_and_owner_time(cur, session_id):
     """In one statement, as a checkpoint may land between two queries of an open session."""
     cur.execute(
-        "SELECT s.exec_time_ms, c.consumed_ms FROM sessions s "
+        "SELECT s.fee_ms, c.consumed_ms, c.unsettled_ms FROM sessions s "
         "LEFT JOIN user_consumption c ON c.user_id = s.user_id "
         "AND c.project_id = s.project_id AND c.machine_id = s.machine_id "
         "WHERE s.id = %s",
@@ -297,16 +297,21 @@ def _db_session_and_owner_time(cur, session_id):
     return cur.fetchone()
 
 
-def test_session_time_charged_to_owner_only(qscheduler_test, db_connect):
+def test_session_fee_billed_to_owner_and_tasks_to_their_users(
+    qscheduler_test, db_connect
+):
     qs = qscheduler_test
     qs.start()
     session_id = qs.new_session(time_limit=30, owner="dave")
     qs.wait_for_session_open(session_id)
-    # Tasks of the owner and of another user: neither is charged on top of the session.
+    # Tasks of the owner and of another user: each is billed to its own user.
     t_alice = qs.submit(TT().compute_time(0.3), session_id=session_id, user="alice")
     t_dave = qs.submit(TT().compute_time(0.3), session_id=session_id, user="dave")
     qs.wait_for_finished(t_alice)
     qs.wait_for_finished(t_dave)
+    # Idle for a while, so the session has a fee (the tasks may overlap, using more than the
+    # session's open time).
+    time.sleep(1.0)
     qs.cancel_session(session_id)
     qs.wait_for_session_closed(session_id)
 
@@ -315,12 +320,19 @@ def test_session_time_charged_to_owner_only(qscheduler_test, db_connect):
         _wait_db_task(cur, t_dave, "finished")
         _wait_db_session_closed(cur, session_id)
 
-        assert _db_task_exec_time(cur, t_alice) > 0
-        assert _db_task_exec_time(cur, t_dave) > 0
-        assert _db_user_consumed(cur, "alice") == 0
-        session_ms, owner_ms = _db_session_and_owner_time(cur, session_id)
-        assert session_ms > 0
-        assert owner_ms == session_ms
+        alice_ms = _db_task_exec_time(cur, t_alice)
+        dave_ms = _db_task_exec_time(cur, t_dave)
+        assert alice_ms > 0
+        assert dave_ms > 0
+        assert _db_user_consumed(cur, "alice") == alice_ms
+        fee_ms, owner_ms, owner_unsettled_ms = _db_session_fee_and_owner_time(
+            cur, session_id
+        )
+        assert fee_ms > 0
+        assert owner_ms == fee_ms + dave_ms
+        assert owner_unsettled_ms == 0
+        cur.execute("SELECT consumed_ms FROM projects WHERE name = %s", [TEST_PROJECT])
+        assert cur.fetchone()[0] == fee_ms + alice_ms + dave_ms
 
 
 def test_session_owner_charged_while_open_and_across_restart(
@@ -335,20 +347,28 @@ def test_session_owner_charged_while_open_and_across_restart(
     with db_connect.cursor() as cur:
         deadline = time.monotonic() + 5.0
         while True:
-            session_ms, owner_ms = _db_session_and_owner_time(cur, session_id)
-            if session_ms:
+            fee_ms, owner_ms, owner_unsettled_ms = _db_session_fee_and_owner_time(
+                cur, session_id
+            )
+            if fee_ms:
                 break
             assert time.monotonic() < deadline, "no session checkpoint"
             time.sleep(0.1)
-        assert owner_ms == session_ms
+        # While the session is open, its fee is unsettled.
+        assert owner_ms == 0
+        assert owner_unsettled_ms == fee_ms
 
     qs.restart()
 
     with db_connect.cursor() as cur:
         _wait_db_session_closed(cur, session_id)
-        session_ms, owner_ms = _db_session_and_owner_time(cur, session_id)
-        assert session_ms > 0
-        assert owner_ms == session_ms
+        # Closed by the restart: its fee is settled.
+        fee_ms, owner_ms, owner_unsettled_ms = _db_session_fee_and_owner_time(
+            cur, session_id
+        )
+        assert fee_ms > 0
+        assert owner_ms == fee_ms
+        assert owner_unsettled_ms == 0
     assert qs.get_session(session_id)["owner"] == "dave"
 
 
@@ -396,12 +416,12 @@ def test_user_consumption_per_project_and_machine(qscheduler_test, db_connect):
         for t in (t_default, t_p2, t_second, t_bob):
             _wait_db_task(cur, t, "finished")
         _wait_db_session_closed(cur, session_id)
-        session_ms, _ = _db_session_and_owner_time(cur, session_id)
+        fee_ms, _, _ = _db_session_fee_and_owner_time(cur, session_id)
         expected_alice = {
             (TEST_PROJECT, TEST_MACHINE_NAME): _db_task_exec_time(cur, t_default),
             ("p2", TEST_MACHINE_NAME): _db_task_exec_time(cur, t_p2),
             (TEST_PROJECT, "second"): _db_task_exec_time(cur, t_second),
-            ("p2", "second"): session_ms,
+            ("p2", "second"): fee_ms,
         }
         expected_bob = {(TEST_PROJECT, "second"): _db_task_exec_time(cur, t_bob)}
         assert all(ms > 0 for ms in expected_alice.values())

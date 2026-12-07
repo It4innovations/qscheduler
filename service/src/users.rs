@@ -27,11 +27,15 @@ pub(crate) async fn list_users_handler(
 
 /// Get the time consumed by a user, per project and machine, sorted by project and machine.
 ///
-/// A user is charged the time of the sessions it owns and the execution time of its tasks outside
-/// a session; tasks inside a session are not charged to their user. Finished tasks and
-/// checkpointed session time are included, while running tasks are included only once they
-/// finish. Removing a machine removes its entries. A combination the user has not consumed any
-/// time on is not listed.
+/// A user is charged the execution time of its tasks, inside a session or not, and the fees of
+/// the sessions it owns. Running tasks are included only once they finish. `consumed_ms` never
+/// decreases: an open session's fee, which may still drop, is reported in `unsettled_ms` (as of
+/// its last checkpoint) until the session closes. Removing a machine removes its entries. A
+/// combination the user has not consumed any time on is not listed.
+///
+/// A project's `consumed_ms` already includes the current fees of its open sessions (it never
+/// decreases either: a fee drops only when a task's at least as long time is billed to the same
+/// project), i.e. what its users have in `unsettled_ms`.
 #[utoipa::path(
     get,
     path = "/users/{name}/consumption",

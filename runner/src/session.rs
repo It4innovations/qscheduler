@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::num::NonZeroU64;
+use std::ops::{Add, AddAssign};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Deserialize, Serialize)]
@@ -111,12 +112,104 @@ impl From<&SessionState> for SessionStateKind {
     }
 }
 
+/// A part of a machine, in thousandths: 1000 is the whole machine.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq, Ord)]
+pub struct SessionShare(u16);
+
+impl Add for SessionShare {
+    type Output = SessionShare;
+    fn add(self, rhs: Self) -> Self {
+        SessionShare(self.0 + rhs.0)
+    }
+}
+
+impl AddAssign for SessionShare {
+    fn add_assign(&mut self, rhs: Self) {
+        self.0 += rhs.0;
+    }
+}
+
+impl SessionShare {
+    const ALL: SessionShare = SessionShare(1_000);
+
+    /// Panics above 1000 (more than the whole machine).
+    pub fn new(share: u16) -> Self {
+        assert!(share <= 1_000);
+        SessionShare(share)
+    }
+
+    #[inline]
+    pub fn complement(&self) -> Self {
+        SessionShare(1_000 - self.0)
+    }
+
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn is_saturated(&self) -> bool {
+        self.0 == 1_000
+    }
+
+    /// The share in thousandths of the machine.
+    pub fn per_mille(&self) -> u16 {
+        self.0
+    }
+
+    pub fn as_f64(&self) -> f64 {
+        (self.0 as f64) / 1_000.0
+    }
+}
+
+/// How a session holds its machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionShareType {
+    /// The whole machine, and nothing else runs while the session is open, even when it has no
+    /// work: pool tasks are held back, and the backend is drained before the session opens.
+    Exclusive,
+    /// A share of the machine (up to all of it), which others use while the session has no
+    /// work.
+    Shared(SessionShare),
+}
+
+impl SessionShareType {
+    /// From the DB's `sessions.share_per_mille`: NULL means exclusive.
+    pub(crate) fn from_db(share_per_mille: Option<i16>) -> Self {
+        match share_per_mille {
+            None => SessionShareType::Exclusive,
+            Some(share) => SessionShareType::Shared(SessionShare::new(share as u16)),
+        }
+    }
+
+    /// The value of the DB's `sessions.share_per_mille`.
+    pub(crate) fn to_db(self) -> Option<i16> {
+        match self {
+            SessionShareType::Exclusive => None,
+            SessionShareType::Shared(share) => Some(share.per_mille() as i16),
+        }
+    }
+
+    pub fn is_exclusive(&self) -> bool {
+        matches!(self, SessionShareType::Exclusive)
+    }
+
+    pub fn share(&self) -> SessionShare {
+        match self {
+            SessionShareType::Exclusive => SessionShare::ALL,
+            SessionShareType::Shared(s) => *s,
+        }
+    }
+}
+
 pub struct SessionConfig {
     pub machine_id: MachineId,
     pub project_id: ProjectId,
-    /// The user owning the session, which counts it while it isn't closed.
     pub owner_id: UserId,
+    pub share_type: SessionShareType,
     pub time_limit: Duration,
+
     /// Notifier that receives the session's open/close events, if any.
     pub notifier: Option<NotifierId>,
 }
@@ -124,7 +217,11 @@ pub struct SessionConfig {
 pub struct Session {
     pub id: SessionId,
     pub state: SessionState,
+    /// How long the session has been open, as of its last checkpoint. Not billed.
     pub consumed: Duration,
+    /// The fee billed to the session's project and owner for the capacity it reserved but
+    /// didn't use, as of its last checkpoint.
+    pub fee: Duration,
     pub created_at: DateTime<Utc>,
     /// When the session closed (monotonic clock); drives its eviction from memory.
     closed: Option<Instant>,
@@ -137,6 +234,7 @@ impl Session {
             id,
             state: SessionState::Waiting,
             consumed: Duration::ZERO,
+            fee: Duration::ZERO,
             created_at,
             closed: None,
             config,
@@ -173,6 +271,35 @@ impl Session {
     }
 }
 
+/// A session's `share` as the API reports it: thousandths of the machine for a shared session
+/// (1000 = the whole machine), or `"exclusive"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum SessionShareInfo {
+    /// A shared session: thousandths of the machine, 1 to 1000.
+    #[schema(title = "Shared")]
+    Shared(u16),
+    /// An exclusive session.
+    #[schema(title = "Exclusive")]
+    Exclusive(ExclusiveShare),
+}
+
+/// The `share` of an exclusive session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ExclusiveShare {
+    Exclusive,
+}
+
+impl From<SessionShareType> for SessionShareInfo {
+    fn from(share_type: SessionShareType) -> Self {
+        match share_type {
+            SessionShareType::Exclusive => SessionShareInfo::Exclusive(ExclusiveShare::Exclusive),
+            SessionShareType::Shared(share) => SessionShareInfo::Shared(share.per_mille()),
+        }
+    }
+}
+
 /// A snapshot of a session's public-facing data, resolved names and all — the shape returned
 /// by `GET /sessions/{id}` and embedded in the session open/close callback.
 #[derive(Clone, Serialize, utoipa::ToSchema)]
@@ -181,12 +308,15 @@ pub struct SessionInfo {
     pub state: SessionStateKind,
     /// Name of the reserved machine.
     pub machine: String,
-    /// Name of the project the session's time is charged to.
+    /// Name of the project the session's fee and its tasks are billed to.
     pub project: String,
-    /// Name of the user owning the session, who is charged the session's time.
+    /// Name of the user owning the session, who is billed the session's fee.
     pub owner: String,
     /// Session lifetime in milliseconds.
     pub time_limit_ms: i64,
+    /// How the session holds the machine: thousandths of the machine for a shared session, or
+    /// `"exclusive"`.
+    pub share: SessionShareInfo,
     pub created_at: DateTime<Utc>,
     /// Absent if the session never opened (still waiting, or closed while still queued).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,10 +324,17 @@ pub struct SessionInfo {
     /// Absent unless the session has closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<DateTime<Utc>>,
-    /// Milliseconds the session has been open, i.e. the time charged to its project and owner. Updated
-    /// periodically while the session is open, so it may appear before `closed_at`.
+    /// Milliseconds the session has been open. Not billed: see `fee_ms`. Updated periodically
+    /// while the session is open, so it may appear before `closed_at`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exectime_ms: Option<i64>,
+    /// Milliseconds billed to the session's project and owner for the capacity the session
+    /// reserved but didn't use: `alpha * max(0, share * open_time - task_time)`, where `alpha`
+    /// is a machine setting. The session's tasks are billed their own time on top of it. Updated
+    /// periodically while the session is open; it may drop when one of the session's tasks
+    /// finishes, by at most that task's time. Absent while zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_ms: Option<i64>,
     /// Name of the notifier that receives the session's open/close events. Absent if the
     /// session was created without `notify`, or its notifier has since been removed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -231,10 +368,12 @@ impl SessionInfo {
             project,
             owner,
             time_limit_ms: session.config.time_limit.as_millis() as i64,
+            share: session.config.share_type.into(),
             created_at: session.created_at,
             opened_at,
             closed_at,
             exectime_ms: crate::task::duration_ms(session.consumed),
+            fee_ms: crate::task::duration_ms(session.fee),
             notify: notifiers.name(session.config.notifier),
         }
     }
@@ -244,11 +383,6 @@ impl SessionInfo {
 pub(crate) struct SessionMap(HashMap<SessionId, Session>);
 
 impl SessionMap {
-    // #[inline]
-    // pub fn get_session(&self, session_id: SessionId) -> &Session {
-    //     self.0.get(&session_id).unwrap()
-    // }
-
     #[inline]
     pub fn get_session_mut(&mut self, session_id: SessionId) -> &mut Session {
         self.0.get_mut(&session_id).unwrap()

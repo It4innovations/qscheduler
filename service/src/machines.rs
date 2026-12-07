@@ -6,11 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use runner::config::{
-    DEFAULT_DECAY_HALF_TIME_MS, DEFAULT_LIMIT_CHECK_INTERVAL_MS, DEFAULT_MAX_CLOCK_SKEW_MS,
-    DEFAULT_MAX_SESSION_TIME_MS, DEFAULT_MAX_TASK_TIME_LIMIT_MS, DEFAULT_QUEUE_SIZE,
-    DEFAULT_TASK_TIME_LIMIT_MS, MachineConfiguration,
-};
+use runner::config::{MachineConfiguration, SharedSessionsConfig, SharedSessionsSettings};
 use runner::core::Core;
 use runner::error::RunnerError;
 use runner::reactor::{
@@ -291,34 +287,6 @@ pub(crate) async fn list_machine_suspensions_handler(
         .map_err(internal_error)
 }
 
-fn default_queue_size() -> usize {
-    DEFAULT_QUEUE_SIZE
-}
-
-fn default_limit_check_interval_ms() -> u32 {
-    DEFAULT_LIMIT_CHECK_INTERVAL_MS
-}
-
-fn default_max_session_time_ms() -> u64 {
-    DEFAULT_MAX_SESSION_TIME_MS
-}
-
-fn default_task_time_limit_ms() -> u64 {
-    DEFAULT_TASK_TIME_LIMIT_MS
-}
-
-fn default_max_task_time_limit_ms() -> u64 {
-    DEFAULT_MAX_TASK_TIME_LIMIT_MS
-}
-
-fn default_max_clock_skew_ms() -> u64 {
-    DEFAULT_MAX_CLOCK_SKEW_MS
-}
-
-fn default_decay_half_time_ms() -> u64 {
-    DEFAULT_DECAY_HALF_TIME_MS
-}
-
 /// The backend a machine dispatches its tasks to.
 #[derive(serde::Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -344,52 +312,62 @@ pub(crate) enum BackendRequest {
     Test,
 }
 
-/// A machine's configuration. Omitted fields get their default values.
+/// A machine's configuration. Fields omitted or `null` are not set: the machine follows the
+/// service's defaults, also when they change in a later version.
 #[derive(serde::Deserialize, utoipa::ToSchema)]
 pub(crate) struct MachineSettings {
     /// Maximum number of tasks submitted to the backend at once.
-    #[serde(default = "default_queue_size")]
     #[schema(default = 4)]
-    queue_size: usize,
+    queue_size: Option<usize>,
     /// How often session time is stored into the DB and task and project time limits are
     /// checked for running work, in milliseconds. After a crash, up to this much session time
     /// may go uncharged.
-    #[serde(default = "default_limit_check_interval_ms")]
     #[schema(default = 2000)]
-    limit_check_interval_ms: u32,
+    limit_check_interval_ms: Option<u32>,
+    /// Minimum duration a session on this machine may request, in milliseconds. Sessions
+    /// requesting shorter are rejected. Must not exceed `max_session_time_ms`.
+    #[schema(default = 600000)]
+    min_session_time_ms: Option<u64>,
     /// Maximum duration a session on this machine may request, in milliseconds. Sessions
     /// requesting longer are rejected.
-    #[serde(default = "default_max_session_time_ms")]
     #[schema(default = 7200000)]
-    max_session_time_ms: u64,
+    max_session_time_ms: Option<u64>,
     /// Time limit of tasks submitted without an explicit `time_limit_ms`, in milliseconds. Must
     /// not exceed `max_task_time_limit_ms`.
-    #[serde(default = "default_task_time_limit_ms")]
-    #[schema(default = 900000)]
-    default_task_time_limit_ms: u64,
+    #[schema(default = 180000)]
+    default_task_time_limit_ms: Option<u64>,
     /// Maximum `time_limit_ms` a task may ask for, in milliseconds. Tasks asking for more are
     /// rejected; tasks already accepted keep their limit when this is lowered.
-    #[serde(default = "default_max_task_time_limit_ms")]
-    #[schema(default = 900000)]
-    max_task_time_limit_ms: u64,
+    #[schema(default = 180000)]
+    max_task_time_limit_ms: Option<u64>,
     /// Maximum assumed lag of the backend's clock behind ours, in milliseconds. Running tasks'
     /// time is estimated so that it never exceeds the true time while the skew stays within
     /// this bound, so time limits never fail a task early; the estimate may lag the true time
     /// by up to this amount (plus one poll interval), letting a task overrun its limit or its
     /// project's budget slightly.
-    #[serde(default = "default_max_clock_skew_ms")]
     #[schema(default = 4000)]
-    max_clock_skew_ms: u64,
+    max_clock_skew_ms: Option<u64>,
     /// Time after which a user's accumulated fair share usage drops to half, in milliseconds;
     /// must be at least 1. Users with less recent usage go first, so a longer time makes past
     /// usage count against a user for longer.
-    #[serde(default = "default_decay_half_time_ms")]
     #[schema(default = 5400000, minimum = 1)]
-    decay_half_time_ms: u64,
+    decay_half_time_ms: Option<u64>,
     /// Whether pulse-level tasks (`kind=pulse`) may be submitted to this machine.
-    #[serde(default)]
     #[schema(default = false)]
-    pulse_access: bool,
+    pulse_access: Option<bool>,
+    /// Whether exclusive sessions may be created on this machine.
+    #[schema(default = false)]
+    allow_exclusive_sessions: Option<bool>,
+    /// Fraction of its unused time an exclusive session pays for: besides its tasks' own time,
+    /// it's billed `alpha * max(0, open_time - task_time)`, and charged the same in fair share.
+    /// 1 bills the whole time the session is open.
+    #[schema(default = 1.0, minimum = 0.0, maximum = 10.0)]
+    exclusive_session_alpha: Option<f64>,
+    /// Whether shared sessions may be created on this machine.
+    #[schema(default = false)]
+    allow_shared_sessions: Option<bool>,
+    /// The shares shared sessions may ask for and what they pay, if they are allowed.
+    shared_sessions: Option<SharedSessionsSettings>,
     backend: BackendRequest,
 }
 
@@ -399,12 +377,17 @@ impl MachineSettings {
             name,
             queue_size: self.queue_size,
             limit_check_interval_ms: self.limit_check_interval_ms,
+            min_session_time_ms: self.min_session_time_ms,
             max_session_time_ms: self.max_session_time_ms,
             default_task_time_limit_ms: self.default_task_time_limit_ms,
             max_task_time_limit_ms: self.max_task_time_limit_ms,
             max_clock_skew_ms: self.max_clock_skew_ms,
             decay_half_time_ms: self.decay_half_time_ms,
             pulse_access: self.pulse_access,
+            allow_exclusive_sessions: self.allow_exclusive_sessions,
+            exclusive_session_alpha: self.exclusive_session_alpha,
+            allow_shared_sessions: self.allow_shared_sessions,
+            shared_sessions: self.shared_sessions.unwrap_or_default(),
             backend: match self.backend {
                 BackendRequest::Test => BackendConfig::Test,
                 BackendRequest::Iqm {
@@ -443,18 +426,25 @@ pub(crate) enum BackendResponse {
     Test,
 }
 
-/// A machine's configuration; the fields mean the same as in `MachineSettings`.
+/// A machine's configuration in effect, with defaults filled in for the settings that are not
+/// set; the fields mean the same as in `MachineSettings`.
 #[derive(serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct MachineResponse {
     name: String,
     queue_size: usize,
     limit_check_interval_ms: u64,
+    min_session_time_ms: u64,
     max_session_time_ms: u64,
     default_task_time_limit_ms: u64,
     max_task_time_limit_ms: u64,
     max_clock_skew_ms: u64,
     decay_half_time_ms: u64,
     pulse_access: bool,
+    allow_exclusive_sessions: bool,
+    exclusive_session_alpha: f64,
+    allow_shared_sessions: bool,
+    /// Applies only if `allow_shared_sessions` is set.
+    shared_sessions: SharedSessionsConfig,
     backend: BackendResponse,
     /// The active suspension, if the machine is suspended.
     suspension: Option<Suspension>,
@@ -467,12 +457,17 @@ impl MachineResponse {
             name: config.name,
             queue_size: config.queue_size,
             limit_check_interval_ms: config.limit_check_interval.as_millis() as u64,
+            min_session_time_ms: config.min_session_time.as_millis() as u64,
             max_session_time_ms: config.max_session_time.as_millis() as u64,
             default_task_time_limit_ms: config.default_task_time_limit.as_millis() as u64,
             max_task_time_limit_ms: config.max_task_time_limit.as_millis() as u64,
             max_clock_skew_ms: config.max_clock_skew.as_millis() as u64,
             decay_half_time_ms: config.decay_half_time.as_millis() as u64,
             pulse_access: config.pulse_access,
+            allow_exclusive_sessions: config.allow_exclusive_sessions,
+            exclusive_session_alpha: config.exclusive_session_alpha,
+            allow_shared_sessions: config.allow_shared_sessions,
+            shared_sessions: config.shared_sessions,
             backend: match config.backend {
                 BackendConfig::Test => BackendResponse::Test,
                 BackendConfig::Iqm(iqm) => BackendResponse::Iqm {
@@ -569,7 +564,8 @@ pub(crate) async fn get_machine_handler(
     Ok(Json(MachineResponse::from_info(info)))
 }
 
-/// Replace a machine's configuration (fields omitted from the body get their default values).
+/// Replace a machine's configuration (settings omitted from the body are unset
+/// and follow the service's defaults).
 /// The machine is restarted with the new configuration, as on a service restart: queued tasks
 /// and sessions are kept, tasks already handed to the backend are re-attached, and an open
 /// session is closed (its unfinished tasks are cancelled). New tasks and sessions are rejected

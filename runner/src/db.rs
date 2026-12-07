@@ -3,7 +3,7 @@ use crate::callback::NotifierId;
 use crate::config::{MachineConfiguration, NotifierConfiguration};
 use crate::error::RunnerError;
 use crate::project::{Project, ProjectId};
-use crate::session::{SessionConfig, SessionId, SessionInfo, SessionStateKind};
+use crate::session::{SessionConfig, SessionId, SessionInfo, SessionShareType, SessionStateKind};
 use crate::suspension::{SuspendCancel, Suspension};
 use crate::task::{CompletedState, TaskConfig, TaskId, TaskInfo, TaskKind, TaskStateKind};
 use crate::user::{UserConsumption, UserId};
@@ -167,7 +167,7 @@ pub struct RestoredTask {
     pub id: i64,
     pub machine_id: i32,
     pub session_id: Option<i64>,
-    pub project_id: Option<i32>,
+    pub project_id: i32,
     pub backend_id: Option<String>,
     pub user_id: i32,
     pub user_name: String,
@@ -192,8 +192,13 @@ pub struct RestoredSession {
     pub updated_at: Option<DateTime<Utc>>,
     pub closed_at: Option<DateTime<Utc>>,
     pub exec_time_ms: Option<i64>,
+    pub fee_ms: Option<i64>,
+    /// Execution time of the session's tasks, finished ones as recorded so far.
+    pub task_time_ms: i64,
     pub created_at: DateTime<Utc>,
     pub notifier_id: Option<i32>,
+    /// NULL for an exclusive session.
+    pub share_per_mille: Option<i16>,
 }
 
 fn exec_time_ms(exec_time: Duration) -> Option<i64> {
@@ -308,16 +313,50 @@ pub async fn load_projects_by_ids(
     .map_err(crate::error::RunnerError::Sqlx)
 }
 
-pub async fn update_task_finished(pool: &PgPool, task_id: TaskId, completed: CompletedState) {
-    if let Err(e) = sqlx::query(
+/// A session's checkpoint written together with the end of one of its tasks: the fee may drop
+/// by at most the task's time, so the two must be applied together for the project's
+/// `consumed_ms` never to decrease.
+pub struct SessionFee {
+    pub session_id: SessionId,
+    pub exec_time: Duration,
+    pub fee: Duration,
+}
+
+/// Runs `query`, the update ending a task, and records `session_fee` in the same transaction.
+async fn end_task(
+    pool: &PgPool,
+    query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    session_fee: Option<&SessionFee>,
+) -> sqlx::Result<()> {
+    let Some(f) = session_fee else {
+        return query.execute(pool).await.map(|_| ());
+    };
+    let mut tx = pool.begin().await?;
+    query.execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE sessions SET exec_time_ms = $2, fee_ms = $3, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(f.session_id.as_i64())
+    .bind(f.exec_time.as_millis() as i64)
+    .bind(f.fee.as_millis() as i64)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+pub async fn update_task_finished(
+    pool: &PgPool,
+    task_id: TaskId,
+    completed: CompletedState,
+    session_fee: Option<&SessionFee>,
+) {
+    let query = sqlx::query(
         "UPDATE tasks SET state = 'finished', payload = NULL, finished_at = $3, exec_time_ms = $2 WHERE id = $1",
     )
     .bind(task_id.as_u64() as i64)
     .bind(exec_time_ms(completed.consumed))
-    .bind(completed.timestamp)
-    .execute(pool)
-    .await
-    {
+    .bind(completed.timestamp);
+    if let Err(e) = end_task(pool, query, session_fee).await {
         tracing::error!(%task_id, error = %e, "failed to update task finished in db");
     }
 }
@@ -327,17 +366,16 @@ pub async fn update_task_failed(
     task_id: TaskId,
     completed: CompletedState,
     error: &str,
+    session_fee: Option<&SessionFee>,
 ) {
-    if let Err(e) = sqlx::query(
+    let query = sqlx::query(
         "UPDATE tasks SET state = 'failed', payload = NULL, finished_at = $4, error = $2, exec_time_ms = $3 WHERE id = $1",
     )
     .bind(task_id.as_u64() as i64)
     .bind(error)
-        .bind(exec_time_ms(completed.consumed))
-        .bind(completed.timestamp)
-    .execute(pool)
-    .await
-    {
+    .bind(exec_time_ms(completed.consumed))
+    .bind(completed.timestamp);
+    if let Err(e) = end_task(pool, query, session_fee).await {
         tracing::error!(%task_id, error = %e, "failed to update task failed in db");
     }
 }
@@ -354,16 +392,19 @@ pub async fn update_tasks_cancelled(pool: &PgPool, task_ids: &[TaskId]) {
     }
 }
 
-pub async fn update_task_cancelled(pool: &PgPool, task_id: TaskId, completed: CompletedState) {
-    if let Err(e) = sqlx::query(
+pub async fn update_task_cancelled(
+    pool: &PgPool,
+    task_id: TaskId,
+    completed: CompletedState,
+    session_fee: Option<&SessionFee>,
+) {
+    let query = sqlx::query(
         "UPDATE tasks SET state = 'cancelled', payload = NULL, finished_at = $3, exec_time_ms = $2 WHERE id = $1",
     )
     .bind(task_id.as_u64() as i64)
     .bind(exec_time_ms(completed.consumed))
-    .bind(completed.timestamp)
-    .execute(pool)
-    .await
-    {
+    .bind(completed.timestamp);
+    if let Err(e) = end_task(pool, query, session_fee).await {
         tracing::error!(%task_id, error = %e, "failed to update task cancelled in db");
     }
 }
@@ -384,11 +425,13 @@ pub async fn close_session_with_tasks(
     pool: &PgPool,
     session_id: SessionId,
     exec_time: Duration,
+    fee: Duration,
     timestamp: DateTime<Utc>,
     cancelled_tasks: &[TaskId],
 ) {
     if let Err(e) =
-        try_close_session_with_tasks(pool, session_id, exec_time, timestamp, cancelled_tasks).await
+        try_close_session_with_tasks(pool, session_id, exec_time, fee, timestamp, cancelled_tasks)
+            .await
     {
         tracing::error!(%session_id, error = %e, "failed to close session in db, changes rolled back");
     }
@@ -410,16 +453,19 @@ async fn try_close_session_with_tasks(
     pool: &PgPool,
     session_id: SessionId,
     exec_time: Duration,
+    fee: Duration,
     timestamp: DateTime<Utc>,
     cancelled_tasks: &[TaskId],
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "UPDATE sessions SET updated_at = NULL, closed_at = $3, exec_time_ms = $2 WHERE id = $1",
+        "UPDATE sessions SET updated_at = NULL, closed_at = $3, exec_time_ms = $2, fee_ms = $4 \
+         WHERE id = $1",
     )
     .bind(session_id.as_u64() as i64)
     .bind(exec_time.as_millis() as i64)
     .bind(timestamp)
+    .bind(fee.as_millis() as i64)
     .execute(&mut *tx)
     .await?;
     for &task_id in cancelled_tasks {
@@ -504,7 +550,7 @@ pub(crate) async fn find_user_consumption(
         return Ok(None);
     };
     let consumption = sqlx::query_as::<_, UserConsumption>(
-        "SELECT p.name AS project, m.name AS machine, c.consumed_ms \
+        "SELECT p.name AS project, m.name AS machine, c.consumed_ms, c.unsettled_ms \
          FROM user_consumption c \
          JOIN projects p ON p.id = c.project_id \
          JOIN machines m ON m.id = c.machine_id \
@@ -527,7 +573,7 @@ pub async fn insert_task(
     )
     .bind(config.machine_id.as_i32())
     .bind(config.parent.session_id().map(|s| s.as_i64()))
-    .bind(config.parent.project_id().map(|p| p.as_i32()))
+    .bind(config.parent.project_id().as_i32())
     .bind(config.user_id.as_i32())
     .bind(config.payload.as_ref())
     .bind(config.payload.len() as i64)
@@ -558,15 +604,24 @@ pub async fn update_task_started(pool: &PgPool, task_id: TaskId, started_at: Dat
     }
 }
 
-pub async fn update_session_exec_time(pool: &PgPool, session_id: SessionId, exec_time_ms: i64) {
-    if let Err(e) =
-        sqlx::query("UPDATE sessions SET exec_time_ms = $2, updated_at = NOW() WHERE id = $1")
-            .bind(session_id.as_i64())
-            .bind(exec_time_ms)
-            .execute(pool)
-            .await
+/// Records an open session's checkpoint: how long it has been open and its fee. A change of the
+/// fee is billed to the session's project and owner by the `session_fee_changed` trigger.
+pub async fn update_session_checkpoint(
+    pool: &PgPool,
+    session_id: SessionId,
+    exec_time: Duration,
+    fee: Duration,
+) {
+    if let Err(e) = sqlx::query(
+        "UPDATE sessions SET exec_time_ms = $2, fee_ms = $3, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(session_id.as_i64())
+    .bind(exec_time.as_millis() as i64)
+    .bind(fee.as_millis() as i64)
+    .execute(pool)
+    .await
     {
-        tracing::error!(%session_id, error = %e, "failed to update session exec_time_ms in db");
+        tracing::error!(%session_id, error = %e, "failed to update session checkpoint in db");
     }
 }
 
@@ -575,14 +630,15 @@ pub async fn insert_session(
     config: &SessionConfig,
 ) -> crate::Result<(SessionId, DateTime<Utc>)> {
     let row = sqlx::query(
-        "INSERT INTO sessions (machine_id, project_id, user_id, time_limit_ms, notifier_id) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at",
+        "INSERT INTO sessions (machine_id, project_id, user_id, time_limit_ms, notifier_id, share_per_mille) \
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at",
     )
     .bind(config.machine_id.as_i32())
     .bind(config.project_id.as_i32())
     .bind(config.owner_id.as_i32())
     .bind(config.time_limit.as_millis() as i64)
     .bind(config.notifier.map(|n| n.as_i32()))
+    .bind(config.share_type.to_db())
     .fetch_one(pool)
     .await?;
 
@@ -618,8 +674,7 @@ pub async fn load_machines(pool: &PgPool) -> crate::Result<Vec<(MachineId, Machi
         let (config, upgraded) = MachineConfiguration::from_stored(config_str)
             .map_err(|e| RunnerError::GenericError(format!("Machine {machine_id}: {e}")))?;
         if upgraded {
-            // Stored right away, so the upgrade happens once: a later change of the defaults
-            // doesn't affect this machine.
+            // Stored right away, so the upgrade happens (and is logged) once.
             update_machine(pool, &config).await?;
         }
         machines.push((machine_id, config));
@@ -795,7 +850,10 @@ pub async fn load_active_sessions(
     let task_session_ids: Vec<i64> = active_tasks.iter().filter_map(|t| t.session_id).collect();
     sqlx::query_as::<_, RestoredSession>(
         "SELECT s.id, s.machine_id, s.project_id, s.user_id, u.name AS owner, s.time_limit_ms, s.opened_at, \
-                s.updated_at, s.closed_at, s.exec_time_ms, s.created_at, s.notifier_id \
+                s.updated_at, s.closed_at, s.exec_time_ms, s.fee_ms, \
+                (SELECT COALESCE(SUM(t.exec_time_ms), 0)::BIGINT FROM tasks t WHERE t.session_id = s.id) \
+                    AS task_time_ms, \
+                s.created_at, s.notifier_id, s.share_per_mille \
          FROM sessions s JOIN users u ON u.id = s.user_id \
          WHERE s.closed_at IS NULL OR s.id = ANY($1) \
          ORDER BY s.id",
@@ -861,7 +919,8 @@ pub(crate) async fn find_task_info(
     task_id: TaskId,
 ) -> crate::Result<Option<TaskInfo>> {
     sqlx::query_as::<_, TaskInfoRow>(
-        "SELECT t.id, m.name AS machine, t.session_id, p.name AS project, t.backend_id, \
+        "SELECT t.id, m.name AS machine, t.session_id, \
+                CASE WHEN t.session_id IS NULL THEN p.name END AS project, t.backend_id, \
                 u.name AS \"user\", t.kind::text AS kind, t.state::text AS state, t.error, t.finished_at, t.exec_time_ms, \
                 t.created_at, t.time_limit_ms, t.started_at, n.name AS notify \
          FROM tasks t \
@@ -901,9 +960,11 @@ struct SessionInfoRow {
     project: String,
     owner: String,
     time_limit_ms: i64,
+    share_per_mille: Option<i16>,
     opened_at: Option<DateTime<Utc>>,
     closed_at: Option<DateTime<Utc>>,
     exec_time_ms: Option<i64>,
+    fee_ms: Option<i64>,
     created_at: DateTime<Utc>,
     notify: Option<String>,
 }
@@ -924,6 +985,7 @@ impl SessionInfoRow {
             project: self.project,
             owner: self.owner,
             time_limit_ms: self.time_limit_ms,
+            share: SessionShareType::from_db(self.share_per_mille).into(),
             created_at: self.created_at,
             opened_at: self.opened_at,
             closed_at: self.closed_at,
@@ -931,6 +993,7 @@ impl SessionInfoRow {
             // always written through the zero-omitting duration_ms helper) — normalize here to
             // match TaskInfo.exectime_ms's omit-when-zero convention.
             exectime_ms: self.exec_time_ms.filter(|&ms| ms != 0),
+            fee_ms: self.fee_ms.filter(|&ms| ms != 0),
             notify: self.notify,
         }
     }
@@ -944,7 +1007,8 @@ pub(crate) async fn find_session_info(
 ) -> crate::Result<Option<SessionInfo>> {
     sqlx::query_as::<_, SessionInfoRow>(
         "SELECT s.id, m.name AS machine, p.name AS project, u.name AS owner, s.time_limit_ms, \
-                s.opened_at, s.closed_at, s.exec_time_ms, s.created_at, n.name AS notify \
+                s.share_per_mille, s.opened_at, s.closed_at, s.exec_time_ms, s.fee_ms, s.created_at, \
+                n.name AS notify \
          FROM sessions s \
          JOIN machines m ON m.id = s.machine_id \
          JOIN projects p ON p.id = s.project_id \
