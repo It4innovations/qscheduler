@@ -70,8 +70,10 @@ def test_restore_running_project_task_accounted_once(qscheduler_test):
     exec_ms = qs.get_task(task_id)["exectime_ms"]
     assert abs(qs.get_project("p")["consumed_ms"] - exec_ms) < 100
 
-    # The DB value (restored after another restart) matches too.
-    qs.restart()
+    # The DB value (restored after another restart) matches too. Not a crash this time: the API
+    # reports the task finished a bit before that is in the DB, and a crash in between would
+    # lose it.
+    qs.restart(kill=False)
     assert abs(qs.get_project("p")["consumed_ms"] - exec_ms) < 100
 
 

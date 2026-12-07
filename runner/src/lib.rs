@@ -22,11 +22,14 @@ pub use backend::{BackendConfig, BackendStream, BackendVersion};
 pub use backend_iqm::{IqmBackendConfig, IqmVersion};
 pub use callback::{MAX_NOTIFIER_NAME_LEN, NotifierId, NotifierInfo};
 pub use machine::{
-    DebugMachineState, DebugQueueItem, DebugRunningSession, DebugSchedulerState, DebugUserState,
-    MachineConfig, MachineId, MachineInfo,
+    DebugMachineState, DebugPoolState, DebugQueueItem, DebugRunningSession, DebugSchedulerState,
+    DebugUserState, MachineConfig, MachineId, MachineInfo,
 };
 pub use project::Project;
-pub use session::{SessionConfig, SessionId, SessionInfo, SessionState};
+pub use session::{
+    ExclusiveShare, SessionConfig, SessionId, SessionInfo, SessionShare, SessionShareInfo,
+    SessionShareType, SessionState,
+};
 pub use suspension::{SuspendCancel, Suspension};
 pub use task::TaskId;
 pub use user::{UserConsumption, UserId};

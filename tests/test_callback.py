@@ -105,24 +105,35 @@ def test_callback_fires_on_task_fail(notify_qs, callback_server):
 
 
 def test_callback_fires_on_task_cancel(notify_qs, callback_server):
+    """Closing a session cancels its unfinished tasks, both running and waiting. The session is
+    cancelled rather than left to expire, so it can't close before the tasks get that far."""
     notify_qs.config(queue_size=1)
     notify_qs.start()
-    session_id = notify_qs.new_session(time_limit=2, notify=NOTIFIER)
+    session_id = notify_qs.new_session(time_limit=60, notify=NOTIFIER)
     notify_qs.wait_for_session_open(session_id)
-    time.sleep(0.3)
-    t1 = notify_qs.submit(TT().compute_time(1), session_id=session_id, notify=NOTIFIER)
-    t2 = notify_qs.submit(TT().compute_time(1), session_id=session_id, notify=NOTIFIER)
-    notify_qs.wait_for_finished(t1)
-    notify_qs.wait_for_cancelled(t2)
-    time.sleep(0.3)
-    wait_for_callbacks(callback_server, count=3)
+    finished = notify_qs.submit(TT(), session_id=session_id, notify=NOTIFIER)
+    notify_qs.wait_for_finished(finished)
+    running, waiting = (
+        notify_qs.submit(TT().compute_time(30), session_id=session_id, notify=NOTIFIER)
+        for _ in range(2)
+    )
+    notify_qs.wait_for_running(running)
+    notify_qs.cancel_session(session_id)
+    notify_qs.wait_for_cancelled(running)
+    notify_qs.wait_for_cancelled(waiting)
+
+    # The three tasks, and the session's opening and closing.
+    wait_for_callbacks(callback_server, count=5)
     states = {
         cb["task"]["id"]: cb["task"]["state"]
         for cb in callback_server.callbacks
         if "task" in cb
     }
-    assert states[t1] == "finished"
-    assert states[t2] == "cancelled"
+    assert states == {
+        finished: "finished",
+        running: "cancelled",
+        waiting: "cancelled",
+    }
 
 
 def test_callback_task_matches_get_task(notify_qs, callback_server):

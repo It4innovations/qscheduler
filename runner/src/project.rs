@@ -9,8 +9,9 @@ pub struct Project {
     pub id: ProjectId,
     pub name: String,
     pub active: bool,
-    /// Confirmed consumption: finished tasks and checkpointed session time, i.e. what the DB
-    /// holds (or is about to). Only ever grows; this is what the API reports.
+    /// Confirmed consumption: finished tasks and the fees of sessions, i.e. what the DB holds
+    /// (or is about to). Never decreases (a session's fee drops only when one of its tasks is
+    /// billed at least as much); this is what the API reports.
     pub consumed: Duration,
     pub limit: Duration,
     /// Estimated time of currently running project tasks. Counted by the limit checks but
@@ -21,6 +22,11 @@ pub struct Project {
 impl Project {
     pub fn update_consumed(&mut self, delta: Duration) {
         self.consumed += delta;
+    }
+
+    /// Bills a change of a session's fee from `old` to `new`.
+    pub fn bill_fee_change(&mut self, old: Duration, new: Duration) {
+        self.consumed = (self.consumed + new).saturating_sub(old);
     }
 
     pub fn add_in_flight(&mut self, delta: Duration) {

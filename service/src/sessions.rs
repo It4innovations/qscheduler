@@ -8,7 +8,9 @@ use runner::reactor::{
     cancel_session, check_new_session, create_session, get_or_create_user, get_project_id_by_name,
     get_session_info, resolve_notifier,
 };
-use runner::{SessionConfig, SessionId, SessionInfo};
+use runner::{
+    SessionConfig, SessionId, SessionInfo, SessionShare, SessionShareInfo, SessionShareType,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,12 +23,20 @@ use crate::{AppState, client_error, client_warn, internal_error};
 pub(crate) struct CreateSessionParams {
     /// Name of the target machine.
     machine: String,
-    /// Name of the project the session's time is charged to.
+    /// Name of the project the session's fee and its tasks are billed to.
     project: String,
-    /// Name of the user owning the session, who is charged the time the session is open.
+    /// Name of the user owning the session, who is billed the session's fee.
     owner: String,
-    /// Session lifetime in milliseconds, at most the machine's `max_session_time_ms`.
+    /// Session lifetime in milliseconds, from the machine's `min_session_time_ms` to its
+    /// `max_session_time_ms`.
     time_limit_ms: u64,
+    /// How the session holds the machine. `exclusive` (the default): the whole machine, and
+    /// nothing else runs while the session is open, even when it has no work. A number: a
+    /// shared session reserving that many thousandths of the machine (1000 = all of it), which
+    /// others use while the session has no work. The machine's `allow_exclusive_sessions`,
+    /// `allow_shared_sessions` and `shared_sessions` settings say which are allowed.
+    #[param(value_type = Option<SessionShareInfo>)]
+    share: Option<String>,
     /// Name of the notifier to send the session's open/close events to. No notification is
     /// sent when omitted.
     notify: Option<String>,
@@ -56,21 +66,29 @@ pub(crate) async fn get_session(
     Ok(Json(info))
 }
 
-/// Create a session — a time-bounded, exclusive reservation of one machine for one project.
-/// The session waits in the machine's queue until it opens; while it is open, tasks are
-/// submitted into it with `POST /tasks?session_id=…`. The project and the owner are charged the
-/// time the session is open; the users of tasks in the session are not charged for those tasks.
-/// Tasks in the session are cancelled when the session closes.
+/// Create a session — a time-bounded reservation of one machine, or of a share of it, for one
+/// project. The session waits in the machine's queue until it opens; while it is open, tasks are
+/// submitted into it with `POST /tasks?session_id=…`. Tasks in the session are cancelled when
+/// the session closes.
+///
+/// Billing: every task in the session is billed its own execution time to the project and to
+/// the task's user, like a task outside a session. On top of that, the project and the owner are
+/// billed the session's fee for the capacity it reserved but didn't use,
+/// `alpha * max(0, share * open_time - task_time)` (`fee_ms` in the session's info; `share` is 1
+/// for an exclusive session, `alpha` a machine setting). Time a task spends running counts as
+/// used, so it's never billed both as the task's time and as fee. The project must have room
+/// for `max(1, alpha) * share * time_limit` when the session is created: what the session costs
+/// if its tasks use at most its share.
 #[utoipa::path(
     post,
     path = "/sessions",
     params(CreateSessionParams),
     responses(
         (status = 201, description = "Session created", body = u64),
-        (status = 402, description = "The project has exceeded its time limit, or the project is not active."),
+        (status = 402, description = "The project has less time left than `max(1, alpha) * share * time_limit` (the session's cost if its tasks use at most its share; `share` is 1 for an exclusive session, `alpha` the machine's setting for the session's kind), or the project is not active."),
         (status = 404, description = "Unknown `machine`."),
         (status = 409, description = "The machine is suspended (the body contains the suspension message), or is being reconfigured or removed."),
-        (status = 422, description = "Unknown `project` or `notify`, `owner` longer than 250 characters, or `time_limit_ms` exceeds the machine's `max_session_time_ms`."),
+        (status = 422, description = "Unknown `project` or `notify`, `owner` longer than 250 characters, `time_limit_ms` is below the machine's `min_session_time_ms` or exceeds its `max_session_time_ms`, or `share` is invalid or not allowed by the machine's `allow_exclusive_sessions` / `allow_shared_sessions` / `shared_sessions`."),
         (status = 429, description = "The owner has reached the service's limit of active items: tasks not yet finished, failed, or cancelled, plus sessions not yet closed. Try again once some of them have ended.")
     )
 )]
@@ -95,6 +113,7 @@ pub(crate) async fn create_session_handler(
         .await
         .map_err(|e| client_error(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let time_limit = Duration::from_millis(params.time_limit_ms);
+    let share_type = parse_share(params.share.as_deref())?;
     // Before the owner gets created, so a rejected request doesn't create it.
     check_new_session(
         &state.core_ref.lock().unwrap(),
@@ -102,6 +121,7 @@ pub(crate) async fn create_session_handler(
         machine_id,
         project_id,
         time_limit,
+        share_type,
     )
     .map_err(create_session_error)?;
     let owner_id = get_or_create_user(&state.core_ref, &params.owner)
@@ -111,6 +131,7 @@ pub(crate) async fn create_session_handler(
         machine_id,
         project_id,
         owner_id,
+        share_type,
         time_limit,
         notifier,
     };
@@ -121,13 +142,33 @@ pub(crate) async fn create_session_handler(
     Ok((StatusCode::CREATED, Json(session_id.as_u64())))
 }
 
+/// Parses the `share` parameter: `exclusive` (also when omitted) or thousandths of the machine.
+fn parse_share(share: Option<&str>) -> Result<SessionShareType, (StatusCode, String)> {
+    match share {
+        None | Some("exclusive") => Ok(SessionShareType::Exclusive),
+        Some(share) => match share.parse::<u16>() {
+            Ok(share) if (1..=1000).contains(&share) => {
+                Ok(SessionShareType::Shared(SessionShare::new(share)))
+            }
+            _ => Err(client_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "'share' must be 'exclusive' or thousandths of the machine, from 1 to 1000",
+            )),
+        },
+    }
+}
+
 /// Maps a rejected session creation to its HTTP status.
 fn create_session_error(e: RunnerError) -> (StatusCode, String) {
     match &e {
         RunnerError::ProjectLimitExceeded(_) | RunnerError::ProjectNotActive(_) => {
             client_warn(StatusCode::PAYMENT_REQUIRED, e)
         }
-        RunnerError::SessionDurationExceedsLimit { .. } => {
+        RunnerError::SessionDurationExceedsLimit { .. }
+        | RunnerError::SessionDurationBelowLimit { .. }
+        | RunnerError::ExclusiveSessionsNotAllowed(_)
+        | RunnerError::SharedSessionsNotAllowed(_)
+        | RunnerError::SessionShareNotAllowed { .. } => {
             client_error(StatusCode::UNPROCESSABLE_ENTITY, e)
         }
         RunnerError::UserActiveItemLimitExceeded { .. } => {

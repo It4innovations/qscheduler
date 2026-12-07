@@ -433,7 +433,7 @@ def test_usage_is_execution_time_not_time_limit(qscheduler_test):
     qs = qscheduler_test
     _start(qs)
     _run(qs, "alice", 0.6, time_limit_ms=10_000)
-    _run(qs, "bob", 0.1, time_limit_ms=900_000)
+    _run(qs, "bob", 0.1, time_limit_ms=180_000)
     _bob_goes_before_alice(qs)
 
 
@@ -610,9 +610,11 @@ def test_suspend_waiting_fails_queued_items_of_all_users(qscheduler_test):
 def test_running_task_finishing_after_suspend_waiting(qscheduler_test):
     qs = qscheduler_test
     _start(qs, queue_size=2)
-    running = qs.submit(TT().compute_time(0.5), user="alice")
+    # Long enough to still run when the machine gets suspended, even if the test is slowed down.
+    running = qs.submit(TT().compute_time(3), user="alice")
     qs.wait_for_running(running)
     qs.suspend_machine("maintenance", cancel="waiting")
+    assert qs.get_task_state(running) == "running"
     qs.wait_for_finished(running)
     qs.resume_machine()
     # Its execution time is charged, and it stops counting as a task in the backend.
@@ -785,7 +787,9 @@ def test_restart_resets_usage(qscheduler_test):
     qs = qscheduler_test
     _start(qs)
     _run(qs, "alice", 0.5)
-    qs.restart()
+    # Graceful, so the finished state of Alice's task is flushed to the DB: after a crash it may
+    # be restored as still in the backend, which counts against her.
+    qs.restart(kill=False)
     with machine_held(qs):
         alice = qs.submit(_quick(), user="alice")
         bob = qs.submit(_quick(), user="bob")
@@ -868,6 +872,25 @@ def test_idle_session_charges_time_held_to_owner(qscheduler_test):
     qs.wait_for_session_closed(session)
     _run(qs, "bob", 0.2)
     _bob_goes_before_alice(qs)
+
+
+def test_closed_session_counts_for_next_session_of_owner(qscheduler_test):
+    """Alice's second session reaches the head of her queue (its usage is frozen) before her
+    first one is charged. The freeze hides only her pool work, so the charge still counts: Bob,
+    with equal usage before, goes next. Otherwise Alice could chain sessions."""
+    qs = qscheduler_test
+    _start(qs)
+    with machine_held(qs):
+        first = qs.new_session(30, owner="alice")
+        second = qs.new_session(30, owner="alice")
+        bob = qs.new_session(30, owner="bob")
+    qs.wait_for_session_open(first)
+    time.sleep(0.5)
+    qs.cancel_session(first)
+    qs.wait_for_session_open(bob)
+    assert qs.get_session_state(second) == "waiting"
+    qs.cancel_session(bob)
+    qs.wait_for_session_open(second)
 
 
 def test_session_task_does_not_set_average(qscheduler_test):

@@ -11,8 +11,14 @@ pub struct UserConsumption {
     pub project: String,
     /// Name of the machine the time was spent on.
     pub machine: String,
-    /// Confirmed time consumed, in milliseconds.
+    /// Time consumed, in milliseconds: the execution time of the user's finished tasks and the
+    /// final fees of the closed sessions it owns. Never decreases.
     pub consumed_ms: i64,
+    /// Current fees of the open sessions the user owns, in milliseconds. Not yet in
+    /// `consumed_ms`, as an open session's fee may still drop (when a task in the session
+    /// finishes, by at most that task's time). Moves to `consumed_ms` when the session closes.
+    /// `consumed_ms + unsettled_ms` is the user's current consumption.
+    pub unsettled_ms: i64,
 }
 
 #[derive(Debug)]

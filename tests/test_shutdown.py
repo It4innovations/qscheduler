@@ -22,7 +22,7 @@ def test_shutdown_flushes_session_close(qscheduler_test, db_connect):
     qs.start()
     session_id = qs.new_session(10)
     qs.wait_for_session_state(session_id, "open")
-    qs.submit(TT(), session_id=session_id)
+    task_id = qs.submit(TT(), session_id=session_id)
     time.sleep(0.3)
     qs.cancel_session(session_id)
     qs.wait_for_session_state(session_id, "closed")
@@ -30,14 +30,19 @@ def test_shutdown_flushes_session_close(qscheduler_test, db_connect):
 
     with db_connect.cursor() as cur:
         cur.execute(
-            "SELECT closed_at, exec_time_ms FROM sessions WHERE id = %s", [session_id]
+            "SELECT closed_at, exec_time_ms, fee_ms FROM sessions WHERE id = %s",
+            [session_id],
         )
-        closed_at, exec_time_ms = cur.fetchone()
+        closed_at, exec_time_ms, fee_ms = cur.fetchone()
+        cur.execute(
+            "SELECT COALESCE(exec_time_ms, 0) FROM tasks WHERE id = %s", [task_id]
+        )
+        task_ms = cur.fetchone()[0]
         cur.execute("SELECT consumed_ms FROM projects WHERE name = %s", [TEST_PROJECT])
         consumed_ms = cur.fetchone()[0]
     assert closed_at is not None
     assert exec_time_ms >= 300
-    assert consumed_ms == exec_time_ms
+    assert consumed_ms == fee_ms + task_ms
 
 
 def test_shutdown_checkpoints_open_session(qscheduler_test, db_connect):
@@ -54,17 +59,19 @@ def test_shutdown_checkpoints_open_session(qscheduler_test, db_connect):
 
     with db_connect.cursor() as cur:
         cur.execute(
-            "SELECT closed_at, updated_at, exec_time_ms FROM sessions WHERE id = %s",
+            "SELECT closed_at, updated_at, exec_time_ms, fee_ms FROM sessions WHERE id = %s",
             [session_id],
         )
-        closed_at, updated_at, exec_time_ms = cur.fetchone()
+        closed_at, updated_at, exec_time_ms, fee_ms = cur.fetchone()
     assert closed_at is None
     assert updated_at is not None
     assert exec_time_ms >= 500
+    # An idle exclusive session with the default alpha of 1 is billed its open time.
+    assert abs(fee_ms - exec_time_ms) <= 1
 
     qs.restart()
     assert qs.get_session_state(session_id) == "closed"
-    assert qs.get_project(TEST_PROJECT)["consumed_ms"] == exec_time_ms
+    assert qs.get_project(TEST_PROJECT)["consumed_ms"] == fee_ms
 
 
 def test_shutdown_applies_accepted_task_cancel(qscheduler_test):

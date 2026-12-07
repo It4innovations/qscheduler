@@ -112,6 +112,25 @@ def test_session_max_duration_rejected(qscheduler):
     qscheduler.new_session(time_limit=3, expect_error=422)
 
 
+def test_session_min_duration_rejected(qscheduler_test):
+    qs = qscheduler_test
+    qs.config(min_session_time=2, shared_sessions=(100, 1000, 100))
+    qs.start()
+    for share in ["exclusive", 500]:
+        r = qs.new_session(time_limit=1, share=share, expect_error=422)
+        assert "minimum session duration" in r.text
+        qs.new_session(time_limit=2, share=share)
+
+
+def test_session_default_min_duration(qscheduler_test):
+    qs = qscheduler_test
+    qs.config(min_session_time=None)
+    qs.start()
+    qs.add_project("big", 10_000_000)
+    qs.new_session(time_limit=599, project="big", expect_error=422)
+    qs.new_session(time_limit=600, project="big")
+
+
 def test_session_no_overlap(qscheduler):
     qscheduler.config(queue_size=2)
     qscheduler.start()
@@ -218,7 +237,9 @@ def test_session_closed_by_restart_evicted_from_memory(qscheduler_test):
 
     session_id = qs.new_session(time_limit=60, owner="alice")
     qs.wait_for_session_open(session_id)
-    qs.restart()
+    # Graceful, so the session's opening is flushed to the DB: after a crash it may be restored
+    # as never opened, and open again.
+    qs.restart(kill=False)
     qs.wait_for_session_closed(session_id)
     assert qs.get_session(session_id)["owner"] == "alice"
 
@@ -232,9 +253,10 @@ def test_cancel_nonexistent_session(qscheduler):
     qscheduler.cancel_session(999_999, expect_error=404)
 
 
-def test_session_task_time_charged_only_via_session(qscheduler_test):
-    """A task in a session isn't charged to the project itself (the session is): the
-    project's consumption equals the session's exec time, not session + task time."""
+def test_session_task_time_replaces_part_of_the_fee(qscheduler_test):
+    """A task in a session is billed its own time, and the session's fee only the time the
+    session didn't use: with the default alpha of 1, an exclusive session costs its open time
+    in total, not open time + task time."""
     qs = qscheduler_test
     qs.config(limit_check_interval=1)
     qs.start()
@@ -245,5 +267,8 @@ def test_session_task_time_charged_only_via_session(qscheduler_test):
     qs.cancel_session(s)
     qs.wait_for_session_closed(s)
 
-    session_ms = qs.get_session(s)["exectime_ms"]
-    assert abs(qs.get_project(TEST_PROJECT)["consumed_ms"] - session_ms) < 100
+    session = qs.get_session(s)
+    task_ms = qs.get_task(t)["exectime_ms"]
+    consumed = qs.get_project(TEST_PROJECT)["consumed_ms"]
+    assert consumed == session["fee_ms"] + task_ms
+    assert abs(consumed - session["exectime_ms"]) < 100

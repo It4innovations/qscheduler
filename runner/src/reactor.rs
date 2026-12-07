@@ -3,9 +3,9 @@ use crate::callback::{NotifierId, NotifierInfo};
 use crate::config::{MachineConfiguration, NotifierConfiguration};
 use crate::core::{Core, CoreRef, CoreSplitMut};
 use crate::error::RunnerError;
-use crate::machine::{DebugSchedulerState, MachineInfo};
+use crate::machine::{DebugSchedulerState, MachineConfig, MachineInfo};
 use crate::project::{Project, ProjectId};
-use crate::session::{SessionConfig, SessionId, SessionInfo, SessionState};
+use crate::session::{SessionConfig, SessionId, SessionInfo, SessionShareType, SessionState};
 use crate::suspension::{
     MAX_SUSPENSION_MESSAGE_LEN, SuspendCancel, Suspension, suspension_task_error,
 };
@@ -282,8 +282,9 @@ pub fn check_new_session(
     machine_id: MachineId,
     project_id: ProjectId,
     time_limit: Duration,
+    share_type: SessionShareType,
 ) -> crate::Result<()> {
-    core.check_new_session(owner, machine_id, project_id, time_limit)
+    core.check_new_session(owner, machine_id, project_id, time_limit, share_type)
 }
 
 #[tracing::instrument(skip_all, fields(session_id = tracing::field::Empty))]
@@ -588,7 +589,7 @@ pub async fn add_machine(
     let machine_id = MachineId::from_db(db::insert_machine(&pool, &config).await?);
     tracing::info!(%machine_id, "Machine added");
     let mut core = core_ref.lock().unwrap();
-    let backend_receiver = core.insert_machine(machine_id, config);
+    let backend_receiver = core.insert_machine(machine_id, config.resolve());
     core.start_launcher(machine_id, backend_receiver, Vec::new());
     get_machine_info(&core, machine_id)
 }
@@ -621,7 +622,7 @@ pub async fn update_machine(
     }
     tracing::info!("Machine configuration updated, restarting its launcher");
     stop_machine_launcher(core_ref, machine_id).await;
-    restart_machine(core_ref, machine_id, config).await?;
+    restart_machine(core_ref, machine_id, config.resolve()).await?;
     get_machine_info(&core_ref.lock().unwrap(), machine_id)
 }
 
@@ -689,7 +690,7 @@ pub async fn remove_machine(
                 .machine_map
                 .get_machine(machine_id)
                 .config()
-                .to_configuration();
+                .clone();
             restart_machine(core_ref, machine_id, config).await?;
             Err(e)
         }
@@ -735,27 +736,28 @@ async fn stop_machine_launcher(core_ref: &CoreRef, machine_id: MachineId) {
 async fn restart_machine(
     core_ref: &CoreRef,
     machine_id: MachineId,
-    config: MachineConfiguration,
+    config: MachineConfig,
 ) -> crate::Result<()> {
-    let backend_receiver = {
+    let (backend_receiver, frozen_session_usages) = {
         let mut core = core_ref.lock().unwrap();
         let old = core.purge_machine(machine_id);
         let backend_receiver = core.insert_machine(machine_id, config);
         let machine = core.split_mut().machine_map.get_machine_mut(machine_id);
         machine.set_unavailable(true);
+        let mut frozen_session_usages = Vec::new();
         if let Some(mut old) = old {
             old.backend().stop();
             machine.inherit_cancel_requests(&mut old);
             machine.inherit_usage(&mut old);
+            frozen_session_usages = old.frozen_session_usages();
         }
-        backend_receiver
+        (backend_receiver, frozen_session_usages)
     };
     let mut resume_tasks = Core::restore(core_ref, Some(machine_id)).await?;
     let mut core = core_ref.lock().unwrap();
-    core.split_mut()
-        .machine_map
-        .get_machine_mut(machine_id)
-        .set_unavailable(false);
+    let machine = core.split_mut().machine_map.get_machine_mut(machine_id);
+    machine.restore_frozen_session_usages(frozen_session_usages);
+    machine.set_unavailable(false);
     core.start_launcher(
         machine_id,
         backend_receiver,

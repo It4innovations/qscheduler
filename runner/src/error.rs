@@ -57,6 +57,30 @@ pub enum RunnerError {
         requested: Duration,
     },
     #[error(
+        "Session duration {requested:?} is below machine '{machine}' minimum session duration of {limit:?}"
+    )]
+    SessionDurationBelowLimit {
+        machine: String,
+        limit: Duration,
+        requested: Duration,
+    },
+    #[error("Machine '{0}' does not allow exclusive sessions")]
+    ExclusiveSessionsNotAllowed(String),
+    #[error("Machine '{0}' does not allow shared sessions")]
+    SharedSessionsNotAllowed(String),
+    #[error(
+        "Session share {share} is not allowed on machine '{machine}': it must be from {} to {} \
+         thousandths, in steps of {}",
+        allowed.min_share,
+        allowed.max_share,
+        allowed.share_step
+    )]
+    SessionShareNotAllowed {
+        machine: String,
+        share: u16,
+        allowed: crate::config::SharedSessionsConfig,
+    },
+    #[error(
         "Task time limit {}ms exceeds the maximum of {}ms on machine '{machine}'",
         requested.as_millis(),
         limit.as_millis()

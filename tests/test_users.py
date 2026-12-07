@@ -1,4 +1,5 @@
 import time
+from datetime import datetime
 from urllib.parse import quote
 
 import pytest
@@ -62,32 +63,58 @@ def test_user_consumption(qscheduler_test):
         time_limit=30, machine="second", project="p2", owner="alice"
     )
     qs.wait_for_session_open(session_id)
-    # The task's user is known, but not charged: the session's owner is.
+    # The task is billed to its user; the session's owner is billed the session's fee.
     t_session = qs.submit(
         TT().compute_time(0.2), machine="second", session_id=session_id, user="bob"
     )
     qs.wait_for_finished(t_session)
     qs.cancel_session(session_id)
     qs.wait_for_session_closed(session_id)
-    session_ms = qs.get_session(session_id)["exectime_ms"]
+    fee_ms = qs.get_session(session_id)["fee_ms"]
+    session_task_ms = qs.get_task(t_session)["exectime_ms"]
 
     expected = [
         {
             "project": TEST_PROJECT,
             "machine": TEST_MACHINE_NAME,
             "consumed_ms": times[0] + times[1],
+            "unsettled_ms": 0,
         },
-        {"project": "p2", "machine": TEST_MACHINE_NAME, "consumed_ms": times[2]},
-        {"project": TEST_PROJECT, "machine": "second", "consumed_ms": times[3]},
-        {"project": "p2", "machine": "second", "consumed_ms": session_ms},
+        {
+            "project": "p2",
+            "machine": TEST_MACHINE_NAME,
+            "consumed_ms": times[2],
+            "unsettled_ms": 0,
+        },
+        {
+            "project": TEST_PROJECT,
+            "machine": "second",
+            "consumed_ms": times[3],
+            "unsettled_ms": 0,
+        },
+        {
+            "project": "p2",
+            "machine": "second",
+            "consumed_ms": fee_ms,
+            "unsettled_ms": 0,
+        },
     ]
     expected.sort(key=lambda e: (e["project"], e["machine"]))
     _wait_consumption(qs, "alice", expected)
-    assert qs.get_user_consumption("bob") == []
+    expected_bob = [
+        {
+            "project": "p2",
+            "machine": "second",
+            "consumed_ms": session_task_ms,
+            "unsettled_ms": 0,
+        }
+    ]
+    _wait_consumption(qs, "bob", expected_bob)
 
     # It stays available after a restart.
     qs.restart()
     assert qs.get_user_consumption("alice") == expected
+    assert qs.get_user_consumption("bob") == expected_bob
     assert qs.list_users() == ["alice", "bob"]
 
 
@@ -112,6 +139,7 @@ def test_user_consumption_name_in_path_is_decoded(qscheduler_test):
                 "project": TEST_PROJECT,
                 "machine": TEST_MACHINE_NAME,
                 "consumed_ms": qs.get_task(task_id)["exectime_ms"],
+                "unsettled_ms": 0,
             }
         ],
     )
@@ -375,3 +403,75 @@ def test_session_owner_stays_counted_past_user_eviction(qscheduler_test):
     qs.cancel_session(session_id)
     qs.wait_for_session_closed(session_id)
     qs.new_session(time_limit=60, owner="alice")
+
+
+def _alice_entry(qs):
+    (entry,) = qs.get_user_consumption("alice")
+    return entry["consumed_ms"], entry["unsettled_ms"]
+
+
+def test_open_session_fee_is_unsettled_until_close(qscheduler_test):
+    qs = qscheduler_test
+    qs.config(limit_check_interval=1)
+    qs.start()
+    session_id = qs.new_session(time_limit=30, owner="alice")
+    qs.wait_for_session_open(session_id)
+    deadline = time.monotonic() + 5.0
+    while not qs.get_user_consumption("alice"):
+        assert time.monotonic() < deadline, "no session checkpoint"
+        time.sleep(0.1)
+    consumed, unsettled = _alice_entry(qs)
+    assert consumed == 0
+    assert unsettled > 0
+
+    qs.cancel_session(session_id)
+    qs.wait_for_session_closed(session_id)
+    fee_ms = qs.get_session(session_id)["fee_ms"]
+    _wait_consumption(
+        qs,
+        "alice",
+        [
+            {
+                "project": TEST_PROJECT,
+                "machine": TEST_MACHINE_NAME,
+                "consumed_ms": fee_ms,
+                "unsettled_ms": 0,
+            }
+        ],
+    )
+
+
+def test_owner_consumed_never_decreases_when_others_work_in_session(qscheduler_test):
+    """Bob's task in Alice's session: its time is Bob's, not part of Alice's fee, and neither
+    Alice's consumption nor the project's ever decreases."""
+    qs = qscheduler_test
+    qs.config(limit_check_interval=1)
+    qs.start()
+    session_id = qs.new_session(time_limit=30, owner="alice")
+    qs.wait_for_session_open(session_id)
+    time.sleep(1.5)
+    task = qs.submit(TT().compute_time(1.5), session_id=session_id, user="bob")
+    samples = []
+    project = []
+    # Sampled until a while after the task finishes: its DB write lands a bit later.
+    finished_at = None
+    while finished_at is None or time.monotonic() < finished_at + 0.8:
+        if qs.get_user_consumption("alice"):
+            samples.append(_alice_entry(qs))
+        project.append(qs.get_project(TEST_PROJECT)["consumed_ms"])
+        if finished_at is None and qs.get_task_state(task) == "finished":
+            finished_at = time.monotonic()
+        time.sleep(0.1)
+
+    consumed = [c for c, _ in samples]
+    assert consumed == sorted(consumed)
+    assert project == sorted(project)
+    # With alpha 1 the fee is the idle time: the session's open time less Bob's task.
+    session = qs.get_session(session_id)
+    opened_at = datetime.fromisoformat(session["opened_at"])
+    open_ms = (datetime.now(opened_at.tzinfo) - opened_at).total_seconds() * 1000
+    task_ms = qs.get_task(task)["exectime_ms"]
+    assert task_ms >= 1_500
+    assert samples[-1][1] <= open_ms - task_ms + 400
+    (bob,) = qs.get_user_consumption("bob")
+    assert bob["consumed_ms"] == task_ms
