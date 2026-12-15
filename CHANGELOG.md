@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.4.0 - 2026-12-15
+
+### Changed
+
+- **Breaking:** sessions are billed differently. Each task in a session is billed its own
+  execution time to the project and to the task's user, like a task outside a session. The
+  project and the session's owner are also billed a fee for reserved but unused capacity,
+  `alpha * max(0, share * open_time - task_time)`. Creating a session needs
+  `max(1, alpha) * share * time_limit` left in the project, otherwise `402`. Upgrade while no
+  session is open.
+- **Breaking:** sessions are not allowed by default. Enable them per machine with
+  `--exclusive-sessions` / `--shared-sessions` (`allow_exclusive_sessions` /
+  `allow_shared_sessions` in the admin API).
+- **Breaking:** new defaults: the default and maximum task time limit is `3m` (was `15m`), and
+  sessions must request at least `min_session_time` (default `10m`).
+- Machine settings left out when a machine is added or updated are no longer stored. The machine
+  follows the defaults of the running version.
+- `GET /users/{name}/consumption` reports an open session's fee in `unsettled_ms` until the
+  session closes.
+
+### Added
+
+- Shared sessions: `POST /sessions` takes `share`, either `exclusive` (the default) or thousandths
+  of the machine. A shared session reserves that share, and others use it while the session has
+  no work. Machine options `--min-session-share`, `--max-session-share`, `--session-share-step`,
+  `--exclusive-session-alpha` (default `1`) and `--shared-session-alpha` (default `0.3`).
+- Session info contains `share` and `fee_ms`.
+- Machine option `--min-session-time` / `min_session_time_ms`.
+- Public, anonymized `GET /stats`: per-machine utilization, waiting tasks and active users over
+  the last 6 hours in 2-minute buckets, plus the sessions open in that window. Cached for up to
+  `--stats-cache-ttl` (default `1m`).
+
 ## v0.3.1 - 2026-11-16
 
 ### Fixed
