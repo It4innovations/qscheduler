@@ -12,4 +12,6 @@ pub struct ServiceConfiguration {
     pub max_user_active_items: u32,
     /// Maximum total size of the payloads of a single user's non-final tasks, in bytes.
     pub max_user_active_payload: u64,
+    /// How long the response of the statistics API is cached.
+    pub stats_cache_ttl: std::time::Duration,
 }

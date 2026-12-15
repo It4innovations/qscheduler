@@ -35,6 +35,14 @@ the `ADMIN_TOKEN` environment variable of the service. When `ADMIN_TOKEN` is uns
 the admin endpoints are disabled and return `403`; a missing or wrong token gets `401`. Backend
 and notifier tokens are accepted but never returned.
 
+## Statistics
+
+`GET /stats` is public (no token) and anonymized: for each machine it reports, in 2-minute
+buckets over the last 6 hours, the task-execution and session utilization, the number of
+waiting tasks and the number of users with unfinished tasks, plus the open and close times of
+the sessions open in that window. It names no user, project, task or session. Responses are
+cached for up to a minute (`--stats-cache-ttl`).
+
 ## Debugging
 
 `GET /debug/scheduler` returns the scheduler's internal state: per machine, each user's queue,

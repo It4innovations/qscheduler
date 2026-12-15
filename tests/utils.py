@@ -117,6 +117,9 @@ class Config:
     shared_session_alpha: float | None = None
     # Bearer token of the admin endpoints; None starts the service without it.
     admin_token: str | None = ADMIN_TOKEN
+    # Cache lifetime of `/stats` (`--stats-cache-ttl`); not the service's default (1 minute), so
+    # tests see fresh statistics. None: the default.
+    stats_cache_ttl: str | None = "0s"
 
 
 # Settings `api_add_machine` and `api_update_machine` add to the given ones, matching `Config`:
@@ -267,6 +270,8 @@ class QScheduler:
             args.append(f"--max-user-active-items={self.cfg.max_user_active_items}")
         if self.cfg.max_user_active_payload is not None:
             args.append(f"--max-user-active-payload={self.cfg.max_user_active_payload}")
+        if self.cfg.stats_cache_ttl is not None:
+            args.append(f"--stats-cache-ttl={self.cfg.stats_cache_ttl}")
         return args
 
     def _start_binary(self, log_name="qscheduler.log"):
@@ -414,6 +419,17 @@ class QScheduler:
         r = requests.get(self.url("users"), timeout=5)
         r.raise_for_status()
         return r.json()
+
+    def get_stats(self) -> dict:
+        """`GET /stats`, without the admin token."""
+        r = requests.get(self.url("stats"), timeout=5)
+        r.raise_for_status()
+        return r.json()
+
+    def get_machine_stats(self, machine: str = TEST_MACHINE_NAME) -> dict:
+        """The entry of `machine` in `GET /stats`."""
+        (entry,) = [m for m in self.get_stats()["machines"] if m["name"] == machine]
+        return entry
 
     def get_user_consumption(self, name: str, expect_error: int | None = None):
         r = requests.get(

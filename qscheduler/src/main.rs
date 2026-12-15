@@ -103,6 +103,10 @@ struct ServeOpts {
     /// `--max-payload`, e.g. `200M` or `1G`. Further submits are rejected until some of them end.
     #[arg(long, default_value = "200M", value_parser = parse_size)]
     pub max_user_active_payload: u64,
+
+    /// How long the response of the public statistics API (`/stats`) is cached, e.g. `1m`.
+    #[arg(long, value_parser = parse_human_time, default_value = "1m")]
+    pub stats_cache_ttl: Duration,
 }
 
 #[derive(Parser)]
@@ -377,6 +381,7 @@ async fn main() {
                 task_retention: opts.task_retention,
                 max_user_active_items: opts.max_user_active_items,
                 max_user_active_payload: opts.max_user_active_payload,
+                stats_cache_ttl: opts.stats_cache_ttl,
             };
             tracing::info!(config = ?config, "starting qscheduler");
             match service::run(env!("CARGO_PKG_VERSION"), config).await {

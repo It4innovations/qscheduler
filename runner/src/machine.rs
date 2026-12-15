@@ -1201,6 +1201,13 @@ impl MachineMap {
     pub fn iter(&self) -> impl Iterator<Item = &Machine> {
         self.machines.values()
     }
+
+    /// Ids and names of all machines.
+    pub fn names(&self) -> impl Iterator<Item = (MachineId, &str)> {
+        self.machines_by_name
+            .iter()
+            .map(|(name, id)| (*id, name.as_str()))
+    }
 }
 
 #[cfg(test)]

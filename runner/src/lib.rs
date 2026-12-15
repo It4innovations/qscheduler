@@ -12,6 +12,7 @@ pub mod machine;
 mod project;
 pub mod reactor;
 mod session;
+pub mod stats;
 pub mod suspension;
 pub mod task;
 mod timestamp;
