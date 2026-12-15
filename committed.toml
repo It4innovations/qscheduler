@@ -1,4 +1,4 @@
-# Commit message check (crate-ci/committed); Conventional Commits drive releases (release-plz.toml).
+# Commit message check (crate-ci/committed): Conventional Commits, whose types say which version bump a change needs.
 style = "conventional"
 allowed_types = ["feat", "fix", "perf", "refactor", "docs", "test", "ci", "build", "chore", "style"]
 subject_length = 72

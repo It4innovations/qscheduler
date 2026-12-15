@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    # release-plz-*: a pushed release branch gets the full CI before a PR is opened
-    branches: [main, "release-plz-*"]
+    branches: [main]
   pull_request:
 
 # Read-only token for all jobs: checkout only; artifacts and caches use the Actions runtime token
@@ -151,10 +150,8 @@ jobs:
   docker-smoke-test:
     name: Docker Image Smoke Test
     needs: check-and-build
-    # Only on main and releases (release-plz-* branch or `chore: release` PR), not feature PRs
-    if: >-
-      github.event_name != 'pull_request' || startsWith(github.head_ref, 'release-plz-')
-      || startsWith(github.event.pull_request.title, 'chore: release')
+    # Only on pushes to main (which releases are tagged from), not on PRs
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     services:
       postgres:
