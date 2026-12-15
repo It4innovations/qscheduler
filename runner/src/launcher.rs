@@ -7,9 +7,10 @@ use crate::project::{ProjectId, ProjectMap};
 use crate::session::{Session, SessionInfo, SessionMap, SessionState};
 use crate::suspension::SuspendCancel;
 use crate::task::{CompletedState, Task, TaskInfo, TaskMap, TaskState};
+use crate::timestamp::trunc_to_micros;
 use crate::user::UserMap;
 use crate::{MachineId, SessionId, TaskId};
-use chrono::{DateTime, SubsecRound, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::future::pending;
 use std::sync::Arc;
@@ -137,12 +138,12 @@ fn session_running_time(
 
 /// Lower bound of a task's running time from the backend's reported start, assuming the
 /// backend's clock lags ours by at most `max_clock_skew`: time since `started_at + skew`.
-fn elapsed_since_backend_start(started_at: DateTime<Utc>, max_clock_skew: Duration) -> Duration {
-    let skew = chrono::Duration::from_std(max_clock_skew).unwrap_or(chrono::Duration::MAX);
-    (Utc::now() - started_at)
-        .checked_sub(&skew)
-        .and_then(|d| d.to_std().ok())
-        .unwrap_or(Duration::ZERO)
+fn elapsed_since_backend_start(started_at: Timestamp, max_clock_skew: Duration) -> Duration {
+    let since_start = Timestamp::now().duration_since(started_at);
+    // Negative, so not convertible, if the start is in our future.
+    Duration::try_from(since_start)
+        .unwrap_or_default()
+        .saturating_sub(max_clock_skew)
 }
 
 enum DbUpdate {
@@ -152,7 +153,7 @@ enum DbUpdate {
     },
     TaskStarted {
         task_id: TaskId,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     TaskFinished {
         task_id: TaskId,
@@ -172,13 +173,13 @@ enum DbUpdate {
     },
     SessionOpened {
         session_id: SessionId,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     },
     SessionClosed {
         session_id: SessionId,
         exec_time: Duration,
         fee: Duration,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         cancelled_tasks: Vec<TaskId>,
     },
     SessionCheckpoint {
@@ -326,7 +327,7 @@ fn try_start_sessions(
         uq.pop_session();
         // TODO (sessions): Check that are still time on project.
         let now = Instant::now();
-        let opened_at = Utc::now();
+        let opened_at = Timestamp::now();
         session.state = SessionState::Open { opened_at };
         machine.start_session(now, session);
         notify_session(
@@ -474,7 +475,7 @@ fn close_running_session(
         }
     }
     let session = session_map.get_session_mut(s.session_id);
-    let now = Utc::now();
+    let now = Timestamp::now();
     session.close(now, user_map);
     let mut cancelled_tasks = Vec::new();
     while let Some(task_id) = s.queue.pop_front() {
@@ -524,7 +525,7 @@ fn close_queued_session(
     notifiers: &NotifierMap,
     db_updates: &mut Vec<DbUpdate>,
 ) {
-    let now = Utc::now();
+    let now = Timestamp::now();
     session.close(now, user_map);
     notify_session(
         notifiers,
@@ -595,7 +596,7 @@ impl FailContext<'_> {
         debug_assert!(bill.is_none());
         let completed = CompletedState {
             consumed,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         };
         self.fail(task_id, completed, charged);
     }
@@ -854,7 +855,7 @@ async fn launcher_main(
                             let task = task_map.get_task_mut(task_id);
                             // Truncated to the DB's precision so the value is stable across a
                             // restart.
-                            let started_at = started_at.trunc_subsecs(6);
+                            let started_at = trunc_to_micros(started_at);
                             // The larger of two lower bounds of the running time: since our own
                             // observation (the execution started before it), and since the
                             // backend's start shifted by the maximum clock skew.

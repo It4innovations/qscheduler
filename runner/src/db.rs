@@ -7,7 +7,8 @@ use crate::session::{SessionConfig, SessionId, SessionInfo, SessionShareType, Se
 use crate::suspension::{SuspendCancel, Suspension};
 use crate::task::{CompletedState, TaskConfig, TaskId, TaskInfo, TaskKind, TaskStateKind};
 use crate::user::{UserConsumption, UserId};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::{Timestamp as DbTimestamp, ToSqlx};
 use sqlx::Row;
 use sqlx::postgres::PgPool;
 use std::time::Duration;
@@ -173,9 +174,9 @@ pub struct RestoredTask {
     pub user_name: String,
     pub kind: String,
     pub payload: Option<Vec<u8>>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: DbTimestamp,
     pub time_limit_ms: Option<i64>,
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<DbTimestamp>,
     pub notifier_id: Option<i32>,
 }
 
@@ -188,14 +189,14 @@ pub struct RestoredSession {
     pub user_id: i32,
     pub owner: String,
     pub time_limit_ms: i64,
-    pub opened_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
-    pub closed_at: Option<DateTime<Utc>>,
+    pub opened_at: Option<DbTimestamp>,
+    pub updated_at: Option<DbTimestamp>,
+    pub closed_at: Option<DbTimestamp>,
     pub exec_time_ms: Option<i64>,
     pub fee_ms: Option<i64>,
     /// Execution time of the session's tasks, finished ones as recorded so far.
     pub task_time_ms: i64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: DbTimestamp,
     pub notifier_id: Option<i32>,
     /// NULL for an exclusive session.
     pub share_per_mille: Option<i16>,
@@ -355,7 +356,7 @@ pub async fn update_task_finished(
     )
     .bind(task_id.as_u64() as i64)
     .bind(exec_time_ms(completed.consumed))
-    .bind(completed.timestamp);
+    .bind(completed.timestamp.to_sqlx());
     if let Err(e) = end_task(pool, query, session_fee).await {
         tracing::error!(%task_id, error = %e, "failed to update task finished in db");
     }
@@ -374,7 +375,7 @@ pub async fn update_task_failed(
     .bind(task_id.as_u64() as i64)
     .bind(error)
     .bind(exec_time_ms(completed.consumed))
-    .bind(completed.timestamp);
+    .bind(completed.timestamp.to_sqlx());
     if let Err(e) = end_task(pool, query, session_fee).await {
         tracing::error!(%task_id, error = %e, "failed to update task failed in db");
     }
@@ -403,17 +404,17 @@ pub async fn update_task_cancelled(
     )
     .bind(task_id.as_u64() as i64)
     .bind(exec_time_ms(completed.consumed))
-    .bind(completed.timestamp);
+    .bind(completed.timestamp.to_sqlx());
     if let Err(e) = end_task(pool, query, session_fee).await {
         tracing::error!(%task_id, error = %e, "failed to update task cancelled in db");
     }
 }
 
-pub async fn update_session_opened(pool: &PgPool, session_id: SessionId, timestamp: DateTime<Utc>) {
+pub async fn update_session_opened(pool: &PgPool, session_id: SessionId, timestamp: Timestamp) {
     if let Err(e) =
         sqlx::query("UPDATE sessions SET opened_at = $2, updated_at = NOW() WHERE id = $1")
             .bind(session_id.as_u64() as i64)
-            .bind(timestamp)
+            .bind(timestamp.to_sqlx())
             .execute(pool)
             .await
     {
@@ -426,7 +427,7 @@ pub async fn close_session_with_tasks(
     session_id: SessionId,
     exec_time: Duration,
     fee: Duration,
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
     cancelled_tasks: &[TaskId],
 ) {
     if let Err(e) =
@@ -437,11 +438,11 @@ pub async fn close_session_with_tasks(
     }
 }
 
-pub async fn close_dead_session(pool: &PgPool, session_id: SessionId, closed_at: DateTime<Utc>) {
+pub async fn close_dead_session(pool: &PgPool, session_id: SessionId, closed_at: Timestamp) {
     if let Err(e) =
         sqlx::query("UPDATE sessions SET updated_at = NULL, closed_at = $2 WHERE id = $1")
             .bind(session_id.as_u64() as i64)
-            .bind(closed_at)
+            .bind(closed_at.to_sqlx())
             .execute(pool)
             .await
     {
@@ -454,7 +455,7 @@ async fn try_close_session_with_tasks(
     session_id: SessionId,
     exec_time: Duration,
     fee: Duration,
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
     cancelled_tasks: &[TaskId],
 ) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
@@ -464,7 +465,7 @@ async fn try_close_session_with_tasks(
     )
     .bind(session_id.as_u64() as i64)
     .bind(exec_time.as_millis() as i64)
-    .bind(timestamp)
+    .bind(timestamp.to_sqlx())
     .bind(fee.as_millis() as i64)
     .execute(&mut *tx)
     .await?;
@@ -473,7 +474,7 @@ async fn try_close_session_with_tasks(
             "UPDATE tasks SET state = 'cancelled', payload = NULL, finished_at = $2 WHERE id = $1",
         )
         .bind(task_id.as_u64() as i64)
-        .bind(timestamp)
+        .bind(timestamp.to_sqlx())
         .execute(&mut *tx)
         .await?;
     }
@@ -563,10 +564,7 @@ pub(crate) async fn find_user_consumption(
     Ok(Some(consumption))
 }
 
-pub async fn insert_task(
-    pool: &PgPool,
-    config: &TaskConfig,
-) -> crate::Result<(TaskId, DateTime<Utc>)> {
+pub async fn insert_task(pool: &PgPool, config: &TaskConfig) -> crate::Result<(TaskId, Timestamp)> {
     let row = sqlx::query(
         "INSERT INTO tasks (machine_id, session_id, project_id, user_id, payload, payload_size, time_limit_ms, notifier_id, kind) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::task_kind) RETURNING id, created_at",
@@ -585,18 +583,18 @@ pub async fn insert_task(
 
     use sqlx::Row;
     let id: i64 = row.get("id");
-    let created_at: DateTime<Utc> = row.get("created_at");
+    let created_at = row.get::<DbTimestamp, _>("created_at").to_jiff();
     let task_id = TaskId::try_from(id as u64)
         .map_err(|_| crate::error::RunnerError::GenericError("invalid task id from db".into()))?;
     Ok((task_id, created_at))
 }
 
 /// Records when the backend first reported the task as running; later reports are ignored.
-pub async fn update_task_started(pool: &PgPool, task_id: TaskId, started_at: DateTime<Utc>) {
+pub async fn update_task_started(pool: &PgPool, task_id: TaskId, started_at: Timestamp) {
     if let Err(e) =
         sqlx::query("UPDATE tasks SET started_at = $2 WHERE id = $1 AND started_at IS NULL")
             .bind(task_id.as_i64())
-            .bind(started_at)
+            .bind(started_at.to_sqlx())
             .execute(pool)
             .await
     {
@@ -628,7 +626,7 @@ pub async fn update_session_checkpoint(
 pub async fn insert_session(
     pool: &PgPool,
     config: &SessionConfig,
-) -> crate::Result<(SessionId, DateTime<Utc>)> {
+) -> crate::Result<(SessionId, Timestamp)> {
     let row = sqlx::query(
         "INSERT INTO sessions (machine_id, project_id, user_id, time_limit_ms, notifier_id, share_per_mille) \
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at",
@@ -644,7 +642,7 @@ pub async fn insert_session(
 
     use sqlx::Row;
     let id: i64 = row.get("id");
-    let created_at: DateTime<Utc> = row.get("created_at");
+    let created_at = row.get::<DbTimestamp, _>("created_at").to_jiff();
     let session_id = SessionId::try_from(id as u64).map_err(|_| {
         crate::error::RunnerError::GenericError("invalid session id from db".into())
     })?;
@@ -741,8 +739,10 @@ fn suspension_from_row(row: &sqlx::postgres::PgRow) -> crate::Result<Suspension>
     Ok(Suspension {
         message: row.try_get("message")?,
         cancel: SuspendCancel::from_db_str(row.try_get("cancel")?)?,
-        suspended_at: row.try_get("suspended_at")?,
-        resumed_at: row.try_get("resumed_at")?,
+        suspended_at: row.try_get::<DbTimestamp, _>("suspended_at")?.to_jiff(),
+        resumed_at: row
+            .try_get::<Option<DbTimestamp>, _>("resumed_at")?
+            .map(DbTimestamp::to_jiff),
     })
 }
 
@@ -874,11 +874,11 @@ struct TaskInfoRow {
     kind: String,
     state: String,
     error: Option<String>,
-    finished_at: Option<DateTime<Utc>>,
+    finished_at: Option<DbTimestamp>,
     exec_time_ms: Option<i64>,
-    created_at: DateTime<Utc>,
+    created_at: DbTimestamp,
     time_limit_ms: Option<i64>,
-    started_at: Option<DateTime<Utc>>,
+    started_at: Option<DbTimestamp>,
     notify: Option<String>,
 }
 
@@ -900,10 +900,10 @@ impl TaskInfoRow {
             backend_id: self.backend_id,
             machine: self.machine,
             state,
-            created_at: self.created_at,
+            created_at: self.created_at.to_jiff(),
             time_limit_ms: self.time_limit_ms.map(|ms| ms as u64),
-            started_at: self.started_at,
-            finished_at: self.finished_at,
+            started_at: self.started_at.map(DbTimestamp::to_jiff),
+            finished_at: self.finished_at.map(DbTimestamp::to_jiff),
             exectime_ms: self.exec_time_ms,
             error: self.error,
             notify: self.notify,
@@ -961,11 +961,11 @@ struct SessionInfoRow {
     owner: String,
     time_limit_ms: i64,
     share_per_mille: Option<i16>,
-    opened_at: Option<DateTime<Utc>>,
-    closed_at: Option<DateTime<Utc>>,
+    opened_at: Option<DbTimestamp>,
+    closed_at: Option<DbTimestamp>,
     exec_time_ms: Option<i64>,
     fee_ms: Option<i64>,
-    created_at: DateTime<Utc>,
+    created_at: DbTimestamp,
     notify: Option<String>,
 }
 
@@ -986,9 +986,9 @@ impl SessionInfoRow {
             owner: self.owner,
             time_limit_ms: self.time_limit_ms,
             share: SessionShareType::from_db(self.share_per_mille).into(),
-            created_at: self.created_at,
-            opened_at: self.opened_at,
-            closed_at: self.closed_at,
+            created_at: self.created_at.to_jiff(),
+            opened_at: self.opened_at.map(DbTimestamp::to_jiff),
+            closed_at: self.closed_at.map(DbTimestamp::to_jiff),
             // sessions.exec_time_ms can hold a literal 0 (unlike tasks.exec_time_ms, which is
             // always written through the zero-omitting duration_ms helper) — normalize here to
             // match TaskInfo.exectime_ms's omit-when-zero convention.

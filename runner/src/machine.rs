@@ -9,7 +9,7 @@ use crate::suspension::{SuspendCancel, Suspension};
 use crate::task::{Task, TaskConfig, TaskId};
 use crate::user::UserMap;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -173,7 +173,7 @@ pub(crate) struct ResumeTask {
     pub cancel: bool,
     /// When the backend first reported the task running, if it did before the restart;
     /// the time limit deadline is rebuilt from it.
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     pub time_limit: Duration,
     /// Project billed for the task's time.
     pub project_id: ProjectId,
@@ -1275,7 +1275,7 @@ mod tests {
 
     /// Queues task `id` of user `u` outside a session.
     fn enqueue_task(m: &mut Machine, u: UserId, id: u64) {
-        m.queue_task(&Task::new(task_id(id), Utc::now(), project_task(u)))
+        m.queue_task(&Task::new(task_id(id), Timestamp::now(), project_task(u)))
             .unwrap();
     }
 
@@ -1283,7 +1283,7 @@ mod tests {
     fn enqueue_session_task(m: &mut Machine, u: UserId, session: u64, id: u64) {
         m.queue_task(&Task::new(
             task_id(id),
-            Utc::now(),
+            Timestamp::now(),
             task_in_session(u, session),
         ))
         .unwrap();
@@ -1292,7 +1292,7 @@ mod tests {
     fn new_session(id: u64, owner: UserId, share_type: SessionShareType) -> Session {
         Session::new(
             session_id(id),
-            Utc::now(),
+            Timestamp::now(),
             SessionConfig {
                 machine_id: MachineId::try_from(1u32).unwrap(),
                 project_id: ProjectId::try_from(1u32).unwrap(),

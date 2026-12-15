@@ -2,9 +2,10 @@ use crate::callback::{NotifierId, NotifierMap};
 use crate::machine::MachineId;
 use crate::project::ProjectId;
 use crate::session::SessionId;
+use crate::timestamp::trunc_to_micros;
 use crate::user::{UserId, UserMap};
 use bytes::Bytes;
-use chrono::{DateTime, SubsecRound, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::{Debug, Display};
@@ -55,14 +56,14 @@ impl TryFrom<u64> for TaskId {
 #[derive(Debug, Clone, Copy)]
 pub struct CompletedState {
     pub consumed: Duration,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl CompletedState {
     pub fn new_zero_now() -> Self {
         CompletedState {
             consumed: Duration::ZERO,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
     }
 
@@ -277,16 +278,16 @@ pub(crate) struct Task {
     id: TaskId,
     state: TaskState,
     backend_id: Option<String>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     /// When the backend first reported the task as running (start of the time limit).
-    started_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
     /// When the task reached a final state (monotonic clock); drives its eviction from memory.
     finished: Option<Instant>,
     config: TaskConfig,
 }
 
 impl Task {
-    pub fn new(task_id: TaskId, created_at: DateTime<Utc>, config: TaskConfig) -> Self {
+    pub fn new(task_id: TaskId, created_at: Timestamp, config: TaskConfig) -> Self {
         Task {
             id: task_id,
             state: TaskState::Waiting,
@@ -307,15 +308,15 @@ impl Task {
         self.backend_id.as_deref()
     }
 
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         self.created_at
     }
 
-    pub fn started_at(&self) -> Option<DateTime<Utc>> {
+    pub fn started_at(&self) -> Option<Timestamp> {
         self.started_at
     }
 
-    pub fn set_started_at(&mut self, started_at: DateTime<Utc>) {
+    pub fn set_started_at(&mut self, started_at: Timestamp) {
         self.started_at = Some(started_at);
     }
 
@@ -364,21 +365,28 @@ pub struct TaskInfo {
     /// Name of the target machine.
     pub machine: String,
     pub state: TaskStateKind,
-    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::timestamp::serialize")]
+    pub created_at: Timestamp,
     /// Execution time limit in milliseconds, counted from `started_at`. When exceeded, the task
     /// is cancelled on the backend and ends `failed`. Absent only for tasks created before time
     /// limits existed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_limit_ms: Option<u64>,
     /// When the backend started running the task, on the backend's clock. Absent until then.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::timestamp::serialize_opt"
+    )]
+    pub started_at: Option<Timestamp>,
     /// When the task reached its final state; absent while it is `waiting` or `running`. For a
     /// task that ran on the backend, this is the backend's timestamp (`finished_at - started_at`
     /// equals `exectime_ms`); for a task ended by the scheduler itself (e.g. cancelled while
     /// queued), it is the scheduler's time.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::timestamp::serialize_opt"
+    )]
+    pub finished_at: Option<Timestamp>,
     /// Milliseconds of execution time consumed, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exectime_ms: Option<i64>,
@@ -419,7 +427,7 @@ impl TaskInfo {
         };
         // Truncated to the DB's precision, so the value doesn't change once the task is evicted
         // from memory and served from the DB.
-        let finished_at = finished_at.map(|t| t.trunc_subsecs(6));
+        let finished_at = finished_at.map(trunc_to_micros);
         TaskInfo {
             id: task.id().as_u64(),
             session: task.config().parent.session_id().map(|s| s.as_u64()),

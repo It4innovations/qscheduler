@@ -1,8 +1,9 @@
 use crate::callback::{NotifierId, NotifierMap};
 use crate::machine::MachineId;
 use crate::project::ProjectId;
+use crate::timestamp::trunc_to_micros;
 use crate::user::{UserId, UserMap};
-use chrono::{DateTime, SubsecRound, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -68,16 +69,16 @@ impl From<NonZeroU64> for SessionId {
 pub enum SessionState {
     Waiting,
     Open {
-        opened_at: DateTime<Utc>,
+        opened_at: Timestamp,
     },
     Closed {
-        opened_at: Option<DateTime<Utc>>,
-        closed_at: DateTime<Utc>,
+        opened_at: Option<Timestamp>,
+        closed_at: Timestamp,
     },
 }
 
 impl SessionState {
-    fn close(&mut self, closed_at: DateTime<Utc>) {
+    fn close(&mut self, closed_at: Timestamp) {
         let opened_at = match self {
             SessionState::Waiting => None,
             SessionState::Open { opened_at } => Some(*opened_at),
@@ -222,14 +223,14 @@ pub struct Session {
     /// The fee billed to the session's project and owner for the capacity it reserved but
     /// didn't use, as of its last checkpoint.
     pub fee: Duration,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// When the session closed (monotonic clock); drives its eviction from memory.
     closed: Option<Instant>,
     pub config: SessionConfig,
 }
 
 impl Session {
-    pub fn new(id: SessionId, created_at: DateTime<Utc>, config: SessionConfig) -> Self {
+    pub fn new(id: SessionId, created_at: Timestamp, config: SessionConfig) -> Self {
         Self {
             id,
             state: SessionState::Waiting,
@@ -246,7 +247,7 @@ impl Session {
     }
 
     /// Closes the session, which stops counting as its owner's active item.
-    pub(crate) fn close(&mut self, closed_at: DateTime<Utc>, user_map: &mut UserMap) {
+    pub(crate) fn close(&mut self, closed_at: Timestamp, user_map: &mut UserMap) {
         self.state.close(closed_at);
         // Before the owner goes idle: see `UserMap::evict_idle`.
         self.closed = Some(Instant::now());
@@ -257,8 +258,8 @@ impl Session {
     /// but the owner has to be loaded after this, as for any session in memory.
     pub(crate) fn set_restored_closed(
         &mut self,
-        opened_at: DateTime<Utc>,
-        closed_at: DateTime<Utc>,
+        opened_at: Timestamp,
+        closed_at: Timestamp,
         owner_name: &str,
         user_map: &mut UserMap,
     ) {
@@ -317,13 +318,20 @@ pub struct SessionInfo {
     /// How the session holds the machine: thousandths of the machine for a shared session, or
     /// `"exclusive"`.
     pub share: SessionShareInfo,
-    pub created_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::timestamp::serialize")]
+    pub created_at: Timestamp,
     /// Absent if the session never opened (still waiting, or closed while still queued).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub opened_at: Option<DateTime<Utc>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::timestamp::serialize_opt"
+    )]
+    pub opened_at: Option<Timestamp>,
     /// Absent unless the session has closed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::timestamp::serialize_opt"
+    )]
+    pub closed_at: Option<Timestamp>,
     /// Milliseconds the session has been open. Not billed: see `fee_ms`. Updated periodically
     /// while the session is open, so it may appear before `closed_at`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -359,8 +367,8 @@ impl SessionInfo {
         };
         // Truncated to the DB's precision, so the values don't change once the session is evicted
         // from memory and served from the DB.
-        let opened_at = opened_at.map(|t| t.trunc_subsecs(6));
-        let closed_at = closed_at.map(|t| t.trunc_subsecs(6));
+        let opened_at = opened_at.map(trunc_to_micros);
+        let closed_at = closed_at.map(trunc_to_micros);
         SessionInfo {
             id: session.id().as_u64(),
             state: SessionStateKind::from(&session.state),

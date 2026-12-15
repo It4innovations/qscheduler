@@ -13,6 +13,7 @@ reqwest    = { workspace = true, features = ["multipart", "json", "stream"] }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }
-sqlx = { workspace = true, features = ["macros", "uuid", "migrate", "chrono"] }
-chrono = { workspace = true }
+sqlx = { workspace = true, features = ["macros", "uuid", "migrate"] }
+jiff = { workspace = true }
+jiff-sqlx = { workspace = true }
 utoipa = { workspace = true }
