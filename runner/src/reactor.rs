@@ -6,12 +6,17 @@ use crate::error::RunnerError;
 use crate::machine::{DebugSchedulerState, MachineConfig, MachineInfo};
 use crate::project::{Project, ProjectId};
 use crate::session::{SessionConfig, SessionId, SessionInfo, SessionShareType, SessionState};
+use crate::stats::{
+    MachineStats, MachineStatsEntry, STATS_BUCKET, STATS_WINDOW, StatsSession, StatsTask,
+    compute_buckets, window_start,
+};
 use crate::suspension::{
     MAX_SUSPENSION_MESSAGE_LEN, SuspendCancel, Suspension, suspension_task_error,
 };
 use crate::task::{TaskConfig, TaskId, TaskInfo};
 use crate::user::{UserConsumption, UserId};
 use crate::{MachineId, db};
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -557,6 +562,56 @@ pub async fn list_machine_suspensions(
 ) -> crate::Result<Vec<Suspension>> {
     let pool = core_ref.lock().unwrap().pool().clone();
     db::list_suspensions(&pool, machine_id).await
+}
+
+/// Anonymized statistics of all machines over the last [`STATS_WINDOW`]. Changes nothing.
+pub async fn get_machine_stats(core_ref: &CoreRef) -> crate::Result<MachineStats> {
+    let (pool, mut machines) = {
+        let core = core_ref.lock().unwrap();
+        let machines: Vec<(MachineId, String)> = core
+            .split()
+            .machine_map
+            .names()
+            .map(|(id, name)| (id, name.to_string()))
+            .collect();
+        (core.pool().clone(), machines)
+    };
+    machines.sort_by(|a, b| a.1.cmp(&b.1));
+    let now = Timestamp::now();
+    let since = window_start(now, STATS_WINDOW, STATS_BUCKET);
+    let tasks = db::load_stats_tasks(&pool, since, now).await?;
+    let sessions = db::load_stats_sessions(&pool, since, now).await?;
+    let mut tasks_by_machine: HashMap<MachineId, Vec<StatsTask>> = HashMap::new();
+    for task in tasks {
+        tasks_by_machine
+            .entry(task.machine_id)
+            .or_default()
+            .push(task);
+    }
+    let mut sessions_by_machine: HashMap<MachineId, Vec<StatsSession>> = HashMap::new();
+    for (machine_id, session) in sessions {
+        sessions_by_machine
+            .entry(machine_id)
+            .or_default()
+            .push(session);
+    }
+    let machines = machines
+        .into_iter()
+        .map(|(machine_id, name)| {
+            let tasks = tasks_by_machine.remove(&machine_id).unwrap_or_default();
+            let sessions = sessions_by_machine.remove(&machine_id).unwrap_or_default();
+            MachineStatsEntry {
+                name,
+                buckets: compute_buckets(now, STATS_WINDOW, STATS_BUCKET, &tasks, &sessions),
+                sessions,
+            }
+        })
+        .collect();
+    Ok(MachineStats {
+        generated_at: now,
+        bucket_secs: STATS_BUCKET.as_secs(),
+        machines,
+    })
 }
 
 /// All machines, sorted by name.

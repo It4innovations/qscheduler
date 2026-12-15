@@ -4,6 +4,7 @@ mod machines;
 mod notifiers;
 mod projects;
 mod sessions;
+mod stats;
 mod tasks;
 mod users;
 
@@ -30,6 +31,10 @@ struct AppState {
     core_ref: CoreRef,
     /// Bearer token required by the admin endpoints; `None` disables them.
     admin_token: Option<String>,
+    /// The last computed statistics and when they were computed.
+    stats_cache: tokio::sync::Mutex<Option<(std::time::Instant, Arc<runner::stats::MachineStats>)>>,
+    /// How long computed statistics are served before being recomputed.
+    stats_cache_ttl: std::time::Duration,
 }
 
 /// Extractor guarding the admin endpoints (machine and notifier management, debugging): requires
@@ -200,6 +205,7 @@ fn api_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(projects::update_project_handler))
         .routes(routes!(users::list_users_handler))
         .routes(routes!(users::get_user_consumption_handler))
+        .routes(routes!(stats::get_stats_handler))
         .routes(routes!(debug::get_debug_scheduler_handler))
 }
 
@@ -241,6 +247,8 @@ pub async fn run(version: &'static str, service_conf: ServiceConfiguration) -> r
         version,
         core_ref: core_ref.clone(),
         admin_token,
+        stats_cache: Default::default(),
+        stats_cache_ttl: service_conf.stats_cache_ttl,
     });
 
     let (router, api) = api_router().with_state(state).split_for_parts();

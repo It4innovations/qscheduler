@@ -4,6 +4,7 @@ use crate::config::{MachineConfiguration, NotifierConfiguration};
 use crate::error::RunnerError;
 use crate::project::{Project, ProjectId};
 use crate::session::{SessionConfig, SessionId, SessionInfo, SessionShareType, SessionStateKind};
+use crate::stats::{StatsSession, StatsTask};
 use crate::suspension::{SuspendCancel, Suspension};
 use crate::task::{CompletedState, TaskConfig, TaskId, TaskInfo, TaskKind, TaskStateKind};
 use crate::user::{UserConsumption, UserId};
@@ -1021,4 +1022,79 @@ pub(crate) async fn find_session_info(
     .await
     .map(|opt| opt.map(SessionInfoRow::into_session_info))
     .map_err(crate::error::RunnerError::Sqlx)
+}
+
+#[derive(sqlx::FromRow)]
+struct StatsTaskRow {
+    machine_id: i32,
+    user_id: i32,
+    created_at: DbTimestamp,
+    started_at: Option<DbTimestamp>,
+    finished_at: Option<DbTimestamp>,
+}
+
+/// Tasks created before `now` that ended after `since` or have not ended yet, for the
+/// statistics.
+pub(crate) async fn load_stats_tasks(
+    pool: &PgPool,
+    since: Timestamp,
+    now: Timestamp,
+) -> crate::Result<Vec<StatsTask>> {
+    let rows = sqlx::query_as::<_, StatsTaskRow>(
+        "SELECT machine_id, user_id, created_at, started_at, finished_at FROM tasks \
+         WHERE created_at < $2 AND (finished_at > $1 OR (finished_at IS NULL AND state = 'waiting'))",
+    )
+    .bind(since.to_sqlx())
+    .bind(now.to_sqlx())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| StatsTask {
+            machine_id: MachineId::from_db(r.machine_id),
+            user_id: r.user_id,
+            created_at: r.created_at.to_jiff(),
+            started_at: r.started_at.map(DbTimestamp::to_jiff),
+            finished_at: r.finished_at.map(DbTimestamp::to_jiff),
+        })
+        .collect())
+}
+
+#[derive(sqlx::FromRow)]
+struct StatsSessionRow {
+    machine_id: i32,
+    share_per_mille: Option<i16>,
+    opened_at: DbTimestamp,
+    closed_at: Option<DbTimestamp>,
+}
+
+/// Sessions opened before `now` that closed after `since` or are still open, sorted by
+/// `opened_at`, for the statistics.
+pub(crate) async fn load_stats_sessions(
+    pool: &PgPool,
+    since: Timestamp,
+    now: Timestamp,
+) -> crate::Result<Vec<(MachineId, StatsSession)>> {
+    let rows = sqlx::query_as::<_, StatsSessionRow>(
+        "SELECT machine_id, share_per_mille, opened_at, closed_at FROM sessions \
+         WHERE opened_at IS NOT NULL AND opened_at < $2 AND (closed_at IS NULL OR closed_at > $1) \
+         ORDER BY opened_at, id",
+    )
+    .bind(since.to_sqlx())
+    .bind(now.to_sqlx())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                MachineId::from_db(r.machine_id),
+                StatsSession {
+                    opened_at: r.opened_at.to_jiff(),
+                    closed_at: r.closed_at.map(DbTimestamp::to_jiff),
+                    share_per_mille: r.share_per_mille.map(|s| s as u16),
+                },
+            )
+        })
+        .collect())
 }
