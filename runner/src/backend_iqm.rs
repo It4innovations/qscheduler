@@ -3,8 +3,8 @@ use crate::backend::{Backend, BackendFuture, BackendStream, BackendVersion, From
 use crate::error::RunnerError;
 use crate::task::{CompletedState, TaskKind, TaskState};
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
+use jiff::Timestamp;
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -91,7 +91,7 @@ struct JobError {
 #[derive(Deserialize)]
 struct TimelineEntry {
     status: String,
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
 }
 
 #[derive(Deserialize)]
@@ -107,7 +107,7 @@ struct JobStatusResponse {
 
 impl JobStatusResponse {
     /// When the job's execution started, per the IQM timeline.
-    fn execution_started(&self) -> Option<DateTime<Utc>> {
+    fn execution_started(&self) -> Option<Timestamp> {
         self.timeline
             .iter()
             .find(|e| e.status == "execution_started")
@@ -115,11 +115,11 @@ impl JobStatusResponse {
     }
 
     /// Timestamp of the newest timeline entry.
-    fn last_timestamp(&self) -> Option<DateTime<Utc>> {
+    fn last_timestamp(&self) -> Option<Timestamp> {
         self.timeline.iter().map(|e| e.timestamp).max()
     }
 
-    fn get_exec_time(&self) -> Option<(DateTime<Utc>, Duration)> {
+    fn get_exec_time(&self) -> Option<(Timestamp, Duration)> {
         let timeline = &self.timeline;
         let start_idx = timeline
             .iter()
@@ -130,8 +130,7 @@ impl JobStatusResponse {
         })?;
         Some((
             ended.timestamp,
-            (ended.timestamp - started.timestamp)
-                .to_std()
+            Duration::try_from(ended.timestamp.duration_since(started.timestamp))
                 .unwrap_or_default(),
         ))
     }
@@ -703,7 +702,7 @@ async fn process_result(
                             // timeline entry.
                             let (end_time, exec_time) = data.get_exec_time().unwrap_or_else(|| {
                                 (
-                                    data.last_timestamp().unwrap_or_else(Utc::now),
+                                    data.last_timestamp().unwrap_or_else(Timestamp::now),
                                     Duration::ZERO,
                                 )
                             });
@@ -764,7 +763,7 @@ mod tests {
         )
         .unwrap();
         let (end, exec) = data.get_exec_time().unwrap();
-        assert_eq!(end.to_rfc3339(), "2026-01-01T10:00:07.500+00:00");
+        assert_eq!(end.to_string(), "2026-01-01T10:00:07.5Z");
         assert_eq!(exec, Duration::from_millis(2500));
     }
 
@@ -778,8 +777,8 @@ mod tests {
         .unwrap();
         assert!(data.get_exec_time().is_none());
         assert_eq!(
-            data.last_timestamp().unwrap().to_rfc3339(),
-            "2026-01-01T10:00:02+00:00"
+            data.last_timestamp().unwrap().to_string(),
+            "2026-01-01T10:00:02Z"
         );
     }
 }

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Maximum length of a suspension message, in characters (matches the DB column).
@@ -45,10 +45,14 @@ impl SuspendCancel {
 pub struct Suspension {
     pub message: String,
     pub cancel: SuspendCancel,
-    pub suspended_at: DateTime<Utc>,
+    #[serde(serialize_with = "crate::timestamp::serialize")]
+    pub suspended_at: Timestamp,
     /// Absent while the suspension is still active.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resumed_at: Option<DateTime<Utc>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::timestamp::serialize_opt"
+    )]
+    pub resumed_at: Option<Timestamp>,
 }
 
 /// The error recorded on a task failed because its machine was suspended.

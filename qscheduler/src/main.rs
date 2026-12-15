@@ -248,8 +248,10 @@ impl MachineConfigArgs {
     }
 }
 
-fn parse_human_time(s: &str) -> Result<Duration, humantime::DurationError> {
-    humantime::parse_duration(s)
+/// Parses a non-negative duration such as `90m`, `1h 30m` or `1d`; a day is always 24 hours.
+fn parse_human_time(s: &str) -> Result<Duration, jiff::Error> {
+    let span: jiff::Span = s.parse()?;
+    Duration::try_from(span.to_duration(jiff::SpanRelativeTo::days_are_24_hours())?)
 }
 
 /// Parses a positive size in bytes: a whole number with an optional K, M, G or T suffix (powers
@@ -590,7 +592,33 @@ async fn cmd_notifier_remove(args: NotifierRemoveArgs) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_max_payload, parse_size};
+    use super::{parse_human_time, parse_max_payload, parse_size};
+    use std::time::Duration;
+
+    #[test]
+    fn parses_human_times() {
+        for (input, seconds) in [
+            ("0s", 0.0),
+            ("500ms", 0.5),
+            ("2s", 2.0),
+            ("2sec", 2.0),
+            ("90m", 5_400.0),
+            ("90min", 5_400.0),
+            ("2h", 7_200.0),
+            ("2hours", 7_200.0),
+            ("1h30m", 5_400.0),
+            ("1h 30m", 5_400.0),
+            ("1d", 86_400.0),
+            ("1day", 86_400.0),
+            ("1w", 604_800.0),
+        ] {
+            let parsed = parse_human_time(input).map_err(|e| e.to_string());
+            assert_eq!(parsed, Ok(Duration::from_secs_f64(seconds)), "{input}");
+        }
+        for input in ["", "soon", "5", "-1m", "1x"] {
+            assert!(parse_human_time(input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn parses_sizes() {

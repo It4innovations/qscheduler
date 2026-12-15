@@ -5,8 +5,8 @@ use crate::backend::{
 use crate::error::RunnerError;
 use crate::task::{CompletedState, TaskKind, TaskState};
 use bytes::Bytes;
-use chrono::Utc;
 use futures_util::stream;
+use jiff::Timestamp;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -72,7 +72,7 @@ impl Backend for TestBackend {
         let state = TaskState::Cancelled {
             completed: CompletedState {
                 consumed: exec_time,
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
             },
         };
         task.state = state.clone();
@@ -144,7 +144,7 @@ impl Backend for TestBackend {
             }
             let _ = sender.send(FromBackendMessage::ExecutionStarted {
                 task_id,
-                started_at: Utc::now(),
+                started_at: Timestamp::now(),
                 observed_at: tokio::time::Instant::now(),
             });
             let _ = sender.send(FromBackendMessage::TaskStateChange {
@@ -162,7 +162,7 @@ impl Backend for TestBackend {
                     return;
                 }
                 let completed = CompletedState {
-                    timestamp: Utc::now(),
+                    timestamp: Timestamp::now(),
                     consumed: Instant::now() - task.started.unwrap(),
                 };
                 let new_state = match body.outcome {

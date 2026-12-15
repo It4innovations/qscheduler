@@ -1,6 +1,6 @@
 use crate::backend_iqm::{IqmBackendConfig, IqmVersion};
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use std::future::Future;
 use std::pin::Pin;
@@ -105,7 +105,7 @@ pub(crate) enum FromBackendMessage {
     /// exceeds the true time. May be reported more than once (e.g. after a restart).
     ExecutionStarted {
         task_id: TaskId,
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
         observed_at: Instant,
     },
 }

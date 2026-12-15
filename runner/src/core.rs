@@ -13,7 +13,8 @@ use crate::task::{Task, TaskConfig, TaskId, TaskInfo, TaskKind, TaskMap, TaskPar
 use crate::user::{User, UserId, UserMap};
 use crate::{BackendVersion, db};
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::Timestamp as DbTimestamp;
 use sqlx::postgres::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -190,8 +191,8 @@ impl Core {
         let mut orphan_cancels: Vec<TaskId> = Vec::new();
         let mut woken: HashSet<MachineId> = HashSet::new();
         let mut resume_tasks: HashMap<MachineId, Vec<ResumeTask>> = HashMap::new();
-        let mut dead_sessions: Vec<(SessionId, DateTime<Utc>)> = Vec::new();
-        let now = Utc::now();
+        let mut dead_sessions: Vec<(SessionId, Timestamp)> = Vec::new();
+        let now = Timestamp::now();
         let task_len = tasks.len();
         {
             let mut core = core_ref.lock().unwrap();
@@ -255,16 +256,19 @@ impl Core {
                     time_limit: Duration::from_millis(s.time_limit_ms as u64),
                     notifier: restore_notifier(s.notifier_id),
                 };
-                let mut session = Session::new(session_id, s.created_at, config);
+                let mut session = Session::new(session_id, s.created_at.to_jiff(), config);
                 session.consumed = Duration::from_millis(s.exec_time_ms.unwrap_or(0) as u64);
                 session.fee = Duration::from_millis(s.fee_ms.unwrap_or(0) as u64);
-                if let Some(opened_at) = s.opened_at {
+                if let Some(opened_at) = s.opened_at.map(DbTimestamp::to_jiff) {
                     // Was opened but crashed before (or without) a clean close: prefer the DB's
                     // own closed_at if it's already set (closed, just not yet reflected at the
                     // task level — see the doc comment on `load_active_sessions`), else fall
                     // back to the last checkpoint (`updated_at`) rather than the restart time,
                     // which would overstate how long the session was actually open.
-                    let closed_at = s.closed_at.or(s.updated_at).unwrap_or(now);
+                    let closed_at = s
+                        .closed_at
+                        .or(s.updated_at)
+                        .map_or(now, DbTimestamp::to_jiff);
                     // A session with `closed_at` set was already charged when it closed. Its
                     // owner was charged the session's cost as it ran, but on a service start
                     // fair share usage starts from scratch: the owner of a session the restart
@@ -359,10 +363,10 @@ impl Core {
                 };
                 if let Some(backend_id) = t.backend_id {
                     // Already submitted to the backend: re-attach for monitoring.
-                    let mut task = Task::new(task_id, t.created_at, config);
+                    let mut task = Task::new(task_id, t.created_at.to_jiff(), config);
                     task.set_state(TaskState::Running, user_map);
                     task.set_backend_id(backend_id.clone());
-                    if let Some(started_at) = t.started_at {
+                    if let Some(started_at) = t.started_at.map(DbTimestamp::to_jiff) {
                         task.set_started_at(started_at);
                     }
                     if let Ok(machine) = machine_map.find_machine_mut(machine_id) {
@@ -375,7 +379,7 @@ impl Core {
                                 backend_id,
                                 payload,
                                 cancel: session_id.is_some(),
-                                started_at: t.started_at,
+                                started_at: t.started_at.map(DbTimestamp::to_jiff),
                                 time_limit,
                                 project_id,
                             });
@@ -392,7 +396,7 @@ impl Core {
                     orphan_cancels.push(task_id);
                 } else {
                     // Still waiting in the queue: re-queue it.
-                    let task = Task::new(task_id, t.created_at, config);
+                    let task = Task::new(task_id, t.created_at.to_jiff(), config);
                     match machine_map.find_machine_mut(machine_id) {
                         Ok(machine) => {
                             if machine.queue_task(&task).is_ok() {
@@ -722,7 +726,7 @@ impl Core {
     pub(crate) fn add_task(
         &mut self,
         task_id: TaskId,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
         config: TaskConfig,
     ) -> crate::Result<TaskId> {
         // Re-checked: concurrent submits of the user may have been added while the task row was
@@ -756,7 +760,7 @@ impl Core {
     pub(crate) fn add_session(
         &mut self,
         session_id: SessionId,
-        created_at: DateTime<Utc>,
+        created_at: Timestamp,
         config: SessionConfig,
     ) -> crate::Result<SessionId> {
         // Re-checked: concurrent requests of the owner may have been added while the session row
